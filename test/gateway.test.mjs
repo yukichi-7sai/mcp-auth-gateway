@@ -1,4 +1,5 @@
 import test from 'node:test';
+import Provider from 'oidc-provider';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -122,26 +123,43 @@ async function authorization(f, service = 'speech', scope = 'speech:send offline
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('referrer-policy'), 'strict-origin');
     const csp = r.headers.get('content-security-policy');
-    assert.ok(csp.includes("form-action 'self' " + new URL(callbackUri).origin + ";"));
+    assert.ok(csp.includes("form-action 'self';"));
     assert.match(csp, /frame-ancestors 'none'/);
     const value = (await r.text()).match(/name="nonce" value="([a-f0-9]+)"/)?.[1];
     assert.ok(value);
     return value;
   }
-  async function complete(decision = 'allow', checkConsent) {
+  async function resume(r) {
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.has('location'), false);
+    assert.equal(r.headers.get('cache-control'), 'no-store');
+    assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(r.headers.get('content-type'), /^text\/html/);
+    assert.equal(r.headers.get('content-security-policy'),
+      "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
+    const html = await r.text();
+    const path = html.match(/<meta http-equiv="refresh" content="0;url=(\/auth\/[A-Za-z0-9_-]{1,128})">/)?.[1];
+    assert.ok(path);
+    assert.equal(path, new URL(r.url).pathname.replace('/approve/', '/auth/'));
+    assert.ok(html.includes('<a href="' + path + '">'));
+    assert.doesNotMatch(html, /<script|<form|code=|state=|https?:/i);
+    assert.ok(!html.includes(password) && !html.includes(query.state));
+    return request(path);
+  }
+  async function submitLogin() {
     const first = await begin();
     assert.match(first.headers.get('location') ?? '', /\/approve\//);
     const login = await next(first);
     const loginToken = await nonce(login);
     const bad = await request(login.url, form({ nonce: 'invalid', password, decision: 'login' }));
     assert.equal(bad.status, 403);
-    const logged = await request(login.url, form({ nonce: loginToken, password, decision: 'login' }));
-    assert.equal(logged.status, 303);
-    const consent = await next(await next(logged));
+    return request(login.url, form({ nonce: loginToken, password, decision: 'login' }));
+  }
+  async function complete(decision = 'allow', checkConsent) {
+    const consent = await next(await resume(await submitLogin()));
     if (checkConsent) checkConsent(await consent.clone().text());
     const result = await request(consent.url, form({ nonce: await nonce(consent), decision }));
-    assert.equal(result.status, 303);
-    const callback = new URL((await next(result)).headers.get('location'));
+    const callback = new URL((await resume(result)).headers.get('location'));
     assert.equal(callback.origin + callback.pathname, callbackUri);
     assert.equal(callback.searchParams.get('state'), query.state);
     return callback.searchParams;
@@ -158,7 +176,7 @@ async function authorization(f, service = 'speech', scope = 'speech:send offline
     };
     return request(meta.token_endpoint, opts);
   };
-  return { begin, complete, exchange, meta, query, resource };
+  return { begin, submitLogin, complete, exchange, meta, query, resource };
 }
 
 test('pre-registered OAuth client with PKCE, owner login, explicit consent, access and refresh', async t => {
@@ -190,6 +208,22 @@ test('pre-registered OAuth client with PKCE, owner login, explicit consent, acce
   assert.notEqual(afterRefresh.access_token, payload.access_token);
   assert.notEqual(afterRefresh.refresh_token, payload.refresh_token);
   assert.equal((await mcp('/mcp/speech', afterRefresh.access_token, 'tools/list')).status, 200);
+});
+
+test('authorization bridge does not navigate if the provider returns a different resume URL', async t => {
+  const f = await fixture(t);
+  const original = Provider.prototype.interactionResult;
+  for (const change of [url => url.replace(f.origin, 'https://gateway.example.org'),
+    url => url + '?extra=1', url => url + '-different']) {
+    const mock = t.mock.method(Provider.prototype, 'interactionResult', async function (...args) {
+      return change(await original.apply(this, args));
+    });
+    const result = await (await authorization(f)).submitLogin();
+    mock.mock.restore();
+    assert.equal(result.status, 400);
+    assert.equal(result.headers.has('location'), false);
+    assert.deepEqual(await result.json(), { error: 'Invalid authorization resume URL' });
+  }
 });
 
 test('owner denial returns access_denied and no code', async t => {

@@ -42,13 +42,10 @@ function readClients(entries, resources, local) {
 }
 
 function approvalPage(res, client, resource, login, nonce, callback, dynamic) {
-  // Browsers also apply form-action to redirects following form submissions.
-  // Only use the authority of the exact, pre-registered callback for this interaction.
-  const action = "form-action 'self' " + new URL(callback).origin;
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Referrer-Policy': 'strict-origin',
-    'Content-Security-Policy': "default-src 'none'; " + action + "; frame-ancestors 'none'; base-uri 'none'"
+    'Content-Security-Policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
   });
   const permissions = resource.entry.toolMode === 'all'
     ? ['上流のすべてのツール（今後追加されるものを含む）'] : [...resource.tools.keys()];
@@ -67,6 +64,25 @@ function approvalPage(res, client, resource, login, nonce, callback, dynamic) {
     '<p>' + escapeHTML(resource.scope) + '</p>' +
     (login ? '' : '<ul>' + permissions.map(name => '<li>' + escapeHTML(name) + '</li>').join('') + '</ul>') +
     '<form method="post"><input type="hidden" name="nonce" value="' + nonce + '">' + controls + '</form></html>');
+}
+
+// Finish the form navigation here. Chromium can apply form-action to the
+// entire 303 chain, including the later OAuth callback on another origin.
+function resumePage(res, origin, uid, returnTo) {
+  const path = '/auth/' + uid;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid) || returnTo !== origin.origin + path) {
+    fail(400, 'Invalid authorization resume URL');
+  }
+  const target = escapeHTML(path);
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+  });
+  res.end('<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<title>認可手続きを続ける</title><meta http-equiv="refresh" content="0;url=' + target + '">' +
+    '<p>自動で移動しない場合は、<a href="' + target + '">こちらから手続きを続けてください</a>。</p></html>');
 }
 
 export function buildOAuth(config, { db, resources, origin, local }) {
@@ -176,17 +192,21 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     }
     const form = new URLSearchParams(await readBody(req, 4096));
     if (!same(form.get('nonce'), nonce)) fail(403, 'Invalid approval request');
+    async function finish(result, options) {
+      const returnTo = await provider.interactionResult(req, res, result, options);
+      return resumePage(res, origin, details.uid, returnTo);
+    }
     const decision = form.get('decision');
     if (prompt === 'login' && decision === 'login') {
       checkRate(loginAttempt);
       const [salt, expected] = config.passwordHash.split(':');
       const value = await derive(form.get('password') ?? '', Buffer.from(salt, 'hex'), 64);
       if (!timingSafeEqual(value, Buffer.from(expected, 'hex'))) fail(403, 'Login failed');
-      return provider.interactionFinished(req, res, { login: { accountId: owner } }, { mergeWithLastSubmission: false });
+      return finish({ login: { accountId: owner } }, { mergeWithLastSubmission: false });
     }
     if (prompt !== 'consent' || details.session?.accountId !== owner) fail(403, 'Invalid authorization state');
     if (decision === 'deny') {
-      return provider.interactionFinished(req, res, { error: 'access_denied', error_description: 'Denied by owner' }, { mergeWithLastSubmission: false });
+      return finish({ error: 'access_denied', error_description: 'Denied by owner' }, { mergeWithLastSubmission: false });
     }
     if (decision !== 'allow') fail(400, 'Invalid decision');
     const grant = details.grantId ? await provider.Grant.find(details.grantId)
@@ -196,7 +216,7 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     if (missingOIDCScope.length) grant.addOIDCScope(missingOIDCScope.filter(s => ['openid', 'offline_access'].includes(s)).join(' '));
     if (dynamic && !registry.approve(client.client_id)) fail(403, 'Registration expired');
     grant.addResourceScope(r.uri, r.scope);
-    return provider.interactionFinished(req, res, { consent: { grantId: await grant.save() } });
+    return finish({ consent: { grantId: await grant.save() } });
   }
 
   async function authorize(raw, r) {
