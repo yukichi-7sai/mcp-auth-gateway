@@ -34,7 +34,7 @@ npm test
 
 1. 設定の `services` に任意のサービス ID を追加し、`upstream` にローカルの接続先を指定します。
 2. `tools` に公開するツールと入力条件を列挙します。外部から変更させない値は `fixedArguments` に置きます。全ツールを許可する場合は `tools` の代わりに `toolMode: "all"` を指定します。
-3. OAuth では、手動登録なら `oauthClients[].services`、動的登録なら `geminiRegistration.services` または `chatgptRegistration.services` に必要なサービス ID だけを追加します。
+3. OAuth では、手動登録なら `oauthClients[].services`、動的登録なら `geminiRegistration.services`、`chatgptRegistration.services`、`claudeRegistration.services` の該当箇所に必要なサービス ID だけを追加します。
 4. 再起動後、権限を与えたクライアントからツール一覧と実際の応答を確認します。
 
 ### 上流の全ツールとスキルを使う
@@ -94,6 +94,12 @@ MCP_GATEWAY_CONFIG="$HOME/.config/mcp-auth-gateway-production/config.json" npm s
 ```
 
 手動登録と Gemini の設定は残したまま併用できます。再起動後、ChatGPT 側で `https://gateway.example.org/mcp/speech` のように対象 URL を指定し、OAuth の動的登録（DCR）を選びます。登録だけではツールは使えません。自分が開始した接続かを確かめたうえで、対象サービスごとに管理者として許可します。接続ごとの ID を含む別形式の戻り先や CIMD は対象外です。[認証の条件](docs/design.md#chatgpt-用の動的登録)
+
+## Claude のクライアント登録
+
+読み上げだけを許す場合は、設定のトップレベルに `"claudeRegistration": { "services": ["speech"] }` を追加します。既定では無効です。Claude 側で OAuth の **Automatic registration (DCR)** を選び、接続先ごとに管理者が許可します。
+
+[Anthropic の案内](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)で手動登録用に示されている `https://claude.ai/api/mcp/auth_callback` の完全一致1件だけを許可します。実際の DCR が同じ戻り先や登録項目を使うかは未確認です。CIMD や他の URL への自動切り替えはありません。
 
 ## Gemini のクライアント登録
 

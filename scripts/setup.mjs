@@ -40,9 +40,9 @@ export function localConfig() {
 }
 
 export function productionConfig(origin, template) {
-  const { port = 18873, services, oauthClients = [], geminiRegistration, chatgptRegistration } = template;
+  const { port = 18873, services, oauthClients = [], geminiRegistration, chatgptRegistration, claudeRegistration } = template;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid local listen port');
-  const profiles = geminiRegistration === undefined && chatgptRegistration === undefined
+  const profiles = geminiRegistration === undefined && chatgptRegistration === undefined && claudeRegistration === undefined
     ? [] : registrationPolicies(template, readServices({ port, services }, new URL(origin), false));
   if (!Array.isArray(oauthClients) || (!oauthClients.length && !profiles.length) ||
       oauthClients.some(c => Object.hasOwn(c, 'secret'))) {
@@ -60,6 +60,7 @@ export function productionConfig(origin, template) {
   Object.assign(config, { environment: 'production', origin, port, services, oauthClients: clients });
   if (geminiRegistration !== undefined) config.geminiRegistration = geminiRegistration;
   if (chatgptRegistration !== undefined) config.chatgptRegistration = chatgptRegistration;
+  if (claudeRegistration !== undefined) config.claudeRegistration = claudeRegistration;
   return { config, bootstrap };
 }
 

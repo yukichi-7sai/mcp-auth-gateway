@@ -18,7 +18,7 @@ import owner from '../examples/speech-owner.json' with { type: 'json' };
 
 const { jwks } = localConfig().config;
 
-async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,geminiRegistration,chatgptRegistration}={}){
+async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,geminiRegistration,chatgptRegistration,claudeRegistration}={}){
   const reserve=createServer();
   reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
   const port=reserve.address().port;
@@ -28,7 +28,7 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,gemi
   const password=randomBytes(20).toString('base64url'), salt=randomBytes(16);
   const seen=[];
   const config={
-    origin,jwks,geminiRegistration,chatgptRegistration,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
+    origin,jwks,geminiRegistration,chatgptRegistration,claudeRegistration,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
     services:{
       library: { ...sample.services.library, upstream: libraryUpstream ?? sample.services.library.upstream },
       speech: speech ?? {
@@ -51,7 +51,7 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,gemi
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     server = buildGateway({ ...config, ...settings }, { db, forward: relay });
     // Restart tests reuse the port; never reuse sockets from a closed listener.
-    if (geminiRegistration || chatgptRegistration) server.maxRequestsPerSocket = 1;
+    if (geminiRegistration || chatgptRegistration || claudeRegistration) server.maxRequestsPerSocket = 1;
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
   }
@@ -1245,4 +1245,90 @@ test('ChatGPT scopes require independent consent and survive a Gemini-only polic
   const token = await (await second.exchange((await second.complete()).get('code'))).json();
   assert.equal((await f.mcp('/mcp/library', token.access_token, 'tools/list')).status, 200);
   assert.equal((await f.mcp('/mcp/speech', token.access_token, 'tools/list')).status, 401);
+});
+
+const claudeCallback = 'https://claude.ai/api/mcp/auth_callback';
+const claudeRegistration = { services: ['speech'] };
+const claudeRequest = { ...chatgptRequest, redirect_uris: [claudeCallback] };
+
+test('Claude DCR requires an opt-in exact callback with the existing metadata and service limits', async t => {
+  const f = await fixture(t, { claudeRegistration });
+  for (const redirect_uris of [
+    [claudeCallback + '/'], [claudeCallback + '?source=example'], [claudeCallback + '#section'],
+    [claudeCallback, chatgptCallback], [chatgptCallback], [googleCallback]
+  ]) {
+    const result = await register(f, { ...claudeRequest, redirect_uris });
+    assert.equal(result.status, 400);
+    assert.deepEqual(await result.json(), { error: 'invalid_redirect_uri' });
+  }
+  for (const change of [{ scope: 'library:read' }, { client_uri: 'https://example.org/' },
+    { token_endpoint_auth_method: 'none' }]) {
+    const result = await register(f, { ...claudeRequest, ...change });
+    assert.equal(result.status, 400);
+    assert.deepEqual(await result.json(), { error: 'invalid_client_metadata' });
+  }
+  assert.equal((await register(f, claudeRequest)).status, 201);
+  assert.equal((await register(f, claudeRequest)).status, 429);
+});
+
+test('Claude can join Gemini and ChatGPT without changing existing registrations or access', async t => {
+  const f = await fixture(t, { geminiRegistration, chatgptRegistration });
+  assert.equal((await register(f, claudeRequest)).status, 400);
+  const authorize = async (body, service, scope) => {
+    const created = await register(f, body);
+    assert.equal(created.status, 201);
+    const client = await created.json();
+    const flow = await authorization(f, service, scope, client);
+    const tokens = await (await flow.exchange((await flow.complete()).get('code'))).json();
+    return { client, tokens, flow };
+  };
+  const google = await authorize(registration, 'library', registration.scope);
+  const chat = await authorize(chatgptRequest, 'speech', 'speech:send openid offline_access');
+  const rows = () => f.db.prepare('SELECT * FROM gemini_clients WHERE id IN (?, ?) ORDER BY id')
+    .all(google.client.client_id, chat.client.client_id);
+  const before = rows();
+  assert.equal(before.length, 2);
+  const access = async (service, token) => (await f.mcp('/mcp/' + service, token, 'tools/list')).status;
+  async function checkExisting() {
+    assert.deepEqual(rows(), before);
+    assert.equal(await access('library', google.tokens.access_token), 200);
+    assert.equal(await access('speech', chat.tokens.access_token), 200);
+  }
+  await f.restart({ claudeRegistration });
+  await checkExisting();
+  const created = await register(f, claudeRequest);
+  assert.equal(created.status, 201);
+  const client = await created.json();
+  assert.deepEqual(client.redirect_uris, [claudeCallback]);
+  assert.equal(await access('speech', client.client_secret), 401);
+  const flow = () => authorization(f, 'speech', 'speech:send offline_access', client);
+  const { begin, query } = await flow();
+  const { code_challenge, code_challenge_method, ...noPkce } = query;
+  for (const request of [noPkce, { ...query, resource: google.flow.resource }]) {
+    const url = new URL((await begin(request)).headers.get('location'));
+    assert.equal(url.origin + url.pathname, claudeCallback);
+    assert.ok(url.searchParams.has('error') && !url.searchParams.has('code'));
+  }
+  assert.equal((await (await flow()).complete('deny')).get('error'), 'access_denied');
+  const consent = await flow();
+  const code = (await consent.complete('allow', text => {
+    assert.match(text, /自動登録（Claude 用）。申告名は未確認/);
+    assert.ok(text.includes(claudeCallback) && text.includes('appdock_speech_speak'));
+  })).get('code');
+  const granted = await (await consent.exchange(code)).json();
+  assert.ok(granted.access_token && granted.refresh_token);
+  await f.restart({ claudeRegistration });
+  assert.equal(await access('speech', granted.access_token), 200);
+  assert.equal(await access('library', granted.access_token), 401);
+  await checkExisting();
+  await f.restart();
+  assert.equal(await access('speech', granted.access_token), 401);
+  await checkExisting();
+  for (const { client, tokens, flow } of [google, chat]) {
+    const response = await fetch(flow.meta.token_endpoint, tokenForm({
+      grant_type: 'refresh_token', refresh_token: tokens.refresh_token, resource: flow.resource,
+      client_id: client.client_id, client_secret: client.client_secret
+    }));
+    assert.equal(response.status, 200);
+  }
 });

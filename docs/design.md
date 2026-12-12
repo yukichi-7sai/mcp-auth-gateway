@@ -28,6 +28,7 @@
 | `port` | ローカルの待受ポート。1024〜65535。既定は 18873。公開ポートとは独立 |
 | `services` | サービス ID をキーとするオブジェクト。小文字の英字で始まり、英小文字、数字、ハイフンを使用可能。48文字以内。末尾の `-key` は予約済み |
 | `oauthClients` | 手動登録するクライアントごとの `id`、任意の表示名 `name`、完全な許可 URL の配列 `redirectUris`、許可するサービス ID の配列 `services` |
+| `claudeRegistration` | 任意。対象 `services` を指定。Claude の固定コールバックのみ。省略時は無効 |
 | `chatgptRegistration` | 任意。対象 `services` を指定。ChatGPT の固定コールバックのみ。省略時は無効 |
 | `geminiRegistration` | 任意。対象 `services` と、`redirectUris` または明示的な `googleProductionCallbacks: true`。省略時は無効 |
 
@@ -108,10 +109,14 @@ MCP 本文は16 KiB、承認フォームは4 KiB、上流通信は要求ごと�
 
 `chatgptRegistration` に `{"services":["speech"]}` のように、既存の OAuth サービス ID を重複なく指定します。サービスごとに異なるスコープが必要です。許可する接続先は [OpenAI の固定コールバック](https://developers.openai.com/plugins/build/auth#redirect-url) `https://chatgpt.com/connector_platform_oauth_redirect` の1件だけで、末尾のスラッシュやクエリを含む別の URI は登録できません。CIMD を案内せず、クライアント申告の URL からメタデータを取得しません。
 
-有効な動的登録プロファイルは同じ `/register`、登録数とリクエスト数の上限を共有します。申告名ではなく戻り先の完全一致で適用先を決め、登録済みクライアントにはそのプロファイルで許可したサービスだけを割り当てます。後からサービスを追加する場合は、設定変更・再起動後に対象プロファイルを再登録し、接続ごとに許可します。片方のプロファイルだけを追加・変更・削除しても、もう片方の登録・認可は変わりません。
+有効な動的登録プロファイルは同じ `/register`、登録数とリクエスト数の上限を共有します。申告名ではなく戻り先の完全一致で適用先を決め、登録済みクライアントにはそのプロファイルで許可したサービスだけを割り当てます。後からサービスを追加する場合は、設定変更・再起動後に対象プロファイルを再登録し、接続ごとに許可します。1つのプロファイルだけを追加・変更・削除しても、他の登録・認可は変わりません。
 
 - `scope` を省略した登録では、対象サービスのスコープと `openid`、更新トークンを要求する場合は `offline_access` を含めます。認可時は対象サービス1件の `resource` と対応するスコープ、PKCE S256 が必要です。トークンの対象はそのサービスに限定されます。
 - 認可サーバーのメタデータに `authorization_response_iss_parameter_supported: true` を掲載し、登録先への認可応答には成功・拒否・エラーいずれも公開 `issuer` と完全一致する `iss` を返します。トークンの発行、認可の有効期限、申告名の扱いは Gemini と共通です。
+
+## Claude 用の動的登録
+
+`claudeRegistration` のサービス指定・スコープ処理・期限・承認手順は ChatGPT と共通です。[公式の手動登録用 URL](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) `https://claude.ai/api/mcp/auth_callback` のみを動的登録でも受け付けます。Claude の実際の DCR が同じ URI、メタデータ、クライアント認証方式（`client_secret_post` または `client_secret_basic`）を使うかは未確認です。
 
 ## Gemini 用の動的登録
 

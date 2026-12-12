@@ -15,6 +15,7 @@ const now = () => Math.floor(Date.now() / 1000);
 const pendingLifetime = 15 * 60;
 const lifetime = 30 * 86400;
 
+const claudeCallback = 'https://claude.ai/api/mcp/auth_callback';
 const chatgptCallback = 'https://chatgpt.com/connector_platform_oauth_redirect';
 
 function policyFor(key, platform, services, resources, callbacks, acceptsCallbacks) {
@@ -25,7 +26,7 @@ function policyFor(key, platform, services, resources, callbacks, acceptsCallbac
   const scopes = targets.map(r => r.scope);
   if (!unique(scopes)) throw new Error('Use distinct service scopes for ' + key);
   // Keep the existing Gemini fingerprint byte for byte. Callback sets for the
-  // two platforms are disjoint; changes only invalidate the affected profile.
+  // platforms are disjoint; changes only invalidate the affected profile.
   const fingerprint = sha(JSON.stringify([callbacks, targets.map(r => [
     r.uri, r.scope, r.entry.upstream, r.entry.toolMode, r.entry.tools, r.entry.skills
   ])])).toString('hex');
@@ -55,19 +56,20 @@ function geminiPolicy(profile, resources) {
   return policyFor('geminiRegistration', 'Gemini', services, resources, callbacks, acceptsCallbacks);
 }
 
-function chatgptPolicy(profile, resources) {
+function fixedPolicy(profile, resources, key, platform, uri) {
   if (profile === undefined) return undefined;
-  if (!record(profile) || Object.keys(profile).some(key => key !== 'services')) {
-    throw new Error('Invalid chatgptRegistration profile');
+  if (!record(profile) || Object.keys(profile).some(field => field !== 'services')) {
+    throw new Error('Invalid ' + key + ' profile');
   }
-  return policyFor('chatgptRegistration', 'ChatGPT', profile.services, resources, [chatgptCallback],
-    uris => Array.isArray(uris) && uris.length === 1 && uris[0] === chatgptCallback);
+  return policyFor(key, platform, profile.services, resources, [uri],
+    uris => Array.isArray(uris) && uris.length === 1 && uris[0] === uri);
 }
 
 export function registrationPolicies(config, resources) {
   return [
     geminiPolicy(config.geminiRegistration, resources),
-    chatgptPolicy(config.chatgptRegistration, resources)
+    fixedPolicy(config.chatgptRegistration, resources, 'chatgptRegistration', 'ChatGPT', chatgptCallback),
+    fixedPolicy(config.claudeRegistration, resources, 'claudeRegistration', 'Claude', claudeCallback)
   ].filter(Boolean);
 }
 
@@ -88,8 +90,8 @@ function registrationMetadata(body, policies) {
       !unique(grant_types) || !grant_types.includes('authorization_code') ||
       grant_types.some(g => !['authorization_code', 'refresh_token'].includes(g))) return undefined;
   const supported = [...policy.scopes];
-  // ChatGPT requests advertised OIDC scopes even when DCR omitted scope.
-  if (policy.platform === 'ChatGPT') supported.push('openid');
+  // Permit advertised OIDC scopes when fixed-callback clients omit DCR scope.
+  if (policy.platform === 'ChatGPT' || policy.platform === 'Claude') supported.push('openid');
   if (grant_types.includes('refresh_token')) supported.push('offline_access');
   const scopes = scope === undefined ? supported : typeof scope === 'string' && scope.split(' ');
   if (!unique(scopes) || !scopes.some(s => policy.scopes.includes(s)) ||
@@ -109,7 +111,7 @@ function registrationMetadata(body, policies) {
 }
 
 export function dynamicRegistry(db, policies) {
-  // Retain the on-disk table and IDs so enabling a second profile requires
+  // Retain the on-disk table and IDs so enabling another profile requires
   // no migration and the existing global registration limits still apply.
   if (!policies.length) {
     if (db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gemini_clients'").get()) {

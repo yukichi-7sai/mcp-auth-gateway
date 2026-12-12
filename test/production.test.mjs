@@ -305,3 +305,21 @@ test('ChatGPT DCR production setup is opt-in and exposes discovery only for auth
   assert.deepEqual(both.config.geminiRegistration, gemini.geminiRegistration);
   assert.deepEqual(both.config.chatgptRegistration, chatgptRegistration);
 });
+
+test('Claude production profile accepts OAuth service IDs only', async t => {
+  const origin = 'https://gateway.example.org';
+  const profile = { services: ['speech'] };
+  const setup = claudeRegistration => productionConfig(origin, { services: speech.services, claudeRegistration });
+  for (const fields of [null, {}, { services: ['unknown'] }, { ...profile, redirectUris: ['https://example.org/'] }]) {
+    assert.throws(() => setup(fields), /claudeRegistration/);
+  }
+  const { config } = setup(profile);
+  assert.deepEqual(config.claudeRegistration, profile);
+  const call = await fixture(t, config);
+  assert.equal((await call('/.well-known/oauth-authorization-server')).json().registration_endpoint, origin + '/register');
+  const result = await call('/register', { method: 'POST', body: {
+    redirect_uris: ['https://claude.ai/api/mcp/auth_callback'], token_endpoint_auth_method: 'client_secret_basic'
+  } });
+  assert.equal(result.status, 201);
+  assert.equal((await call('/mcp/speech', { method: 'POST', key: result.json().client_secret })).status, 401);
+});
