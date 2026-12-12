@@ -1,10 +1,14 @@
 import { createServer } from 'node:http';
-import { Client, SERVER_INFO_META_KEY, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler, isLegacyRequest, Server, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
+import {
+  createMcpHandler, isLegacyRequest, ProtocolError, ProtocolErrorCode, Server,
+  WebStandardStreamableHTTPServerTransport
+} from '@modelcontextprotocol/server';
 import { MAX_BODY, checkRate, fail, perMinute, readBody, same, send, sha } from './http.mjs';
 import { buildOAuth } from './oauth.mjs';
 import { gatewayOrigin, readServices } from './services.mjs';
+import { registerSkills, skillCapabilities, supportsSkills } from './skills.mjs';
+import { listTools, mcpForward, privateCache, readUpstream } from './upstream.mjs';
 
 const resourcePrefix = '/.well-known/oauth-protected-resource';
 const resultError = text => ({ isError: true, content: [{ type: 'text', text }] });
@@ -21,15 +25,16 @@ function challenge(req, res, r, key, status, invalid) {
 
 async function callTool(r, params, forward) {
   const tool = r.tools.get(params.name);
-  if (!tool) return resultError('Tool not allowed');
-  const args = tool.argumentsFor(params.arguments ?? {});
+  const all = r.entry.toolMode === 'all';
+  if (!all && !tool) return resultError('Tool not allowed');
+  const args = all ? (params.arguments ?? {}) : tool.argumentsFor(params.arguments ?? {});
   if (!args) return resultError('Invalid tool arguments');
   if (r.active >= (r.limits.maxConcurrent ?? Infinity) || !r.admit()) return resultError('Busy; try again later');
   r.active++;
   try {
-    const data = await forward(r.entry, tool.upstreamTool, args);
+    const data = await forward(r.entry, tool?.upstreamTool ?? params.name, args);
     if (data.isError) return resultError('Upstream rejected the request');
-    return tool.successResult ?? data;
+    return tool?.successResult ?? data;
   } catch {
     return resultError('Upstream request failed');
   } finally {
@@ -39,21 +44,42 @@ async function callTool(r, params, forward) {
 
 function toolEndpoint(r, forward) {
   // Share the policy, not protocol or caller state, across requests.
-  function makeServer() {
-    const mcp = new Server({ name: 'mcp-auth-gateway-' + r.id, version: '0.1.0' }, { capabilities: { tools: {} } });
-    mcp.setRequestHandler('tools/list', async () => ({ tools: [...r.tools.values()].map(tool => tool.published) }));
-    mcp.setRequestHandler('tools/call', ({ params }) => callTool(r, params, forward));
+  const all = r.entry.toolMode === 'all';
+  async function makeServer(discovery) {
+    // Probe optional capabilities only for authenticated discovery, never at
+    // startup. Operations check them on their own fresh upstream connection.
+    const available = discovery && (all || r.entry.skills)
+      ? await readUpstream(r, client => ({
+        tools: !!client.getServerCapabilities()?.tools, skills: supportsSkills(client)
+      })) : undefined;
+    const tools = !all || available?.tools !== false;
+    const skills = r.entry.skills && available?.skills !== false;
+    const capabilities = { ...(tools && { tools: {} }), ...(skills && skillCapabilities()) };
+    const mcp = new Server({ name: 'mcp-auth-gateway-' + r.id, version: '0.1.0' }, { capabilities });
+    if (tools) {
+      mcp.setRequestHandler('tools/list', async ({ params }) => {
+        if (params?.cursor !== undefined) throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Unexpected cursor');
+        return {
+          tools: all ? await readUpstream(r, listTools) : [...r.tools.values()].map(tool => tool.published),
+          ...privateCache
+        };
+      });
+      mcp.setRequestHandler('tools/call', ({ params }) => callTool(r, params, forward));
+    }
+    if (skills) registerSkills(mcp, r);
     return mcp;
   }
 
-  const modern = createMcpHandler(makeServer, { legacy: 'reject', maxSubscriptions: 0 });
+  const modern = createMcpHandler(({ requestInfo }) => makeServer(
+    requestInfo.headers.get('mcp-method') === 'server/discover'
+  ), { legacy: 'reject', maxSubscriptions: 0 });
   const serve = toNodeHandler({
     async fetch(request, options) {
       if (!await isLegacyRequest(request, options.parsedBody)) return modern.fetch(request, options);
 
       // The SDK's default legacy fallback streams SSE. Preserve single JSON
       // replies on this endpoint, including for the older protocol revisions.
-      const mcp = makeServer();
+      const mcp = await makeServer(options.parsedBody.method === 'initialize');
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: undefined, enableJsonResponse: true
       });
@@ -176,41 +202,4 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
     for (const r of resources.values()) void r.endpoint.close();
   });
   return server;
-}
-
-async function mcpForward(entry, name, args) {
-  const client = new Client({ name: 'mcp-auth-gateway', version: '0.1.0' }, {
-    versionNegotiation: { mode: 'auto' },
-    inputRequired: { autoFulfill: false }
-  });
-  const signal = AbortSignal.timeout(5000);
-  let cleanupSignal;
-  const transport = new StreamableHTTPClientTransport(new URL(entry.upstream), {
-    requestInit: { redirect: 'error' },
-    fetch: (url, options) => {
-      const deadline = options?.method === 'DELETE' && cleanupSignal ? cleanupSignal : signal;
-      return fetch(url, {
-        ...options, redirect: 'error',
-        signal: options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline
-      });
-    }
-  });
-  try {
-    await client.connect(transport, { signal, timeout: 5000 });
-    // Use the SDK's schema-checked one-shot method. callTool() can refresh
-    // tools/list and replay a call on a modern header mismatch.
-    const result = await client.request({ method: 'tools/call', params: { name, arguments: args } }, { signal, timeout: 5000 });
-    // A 2026 result can carry its original server identity. The SDK stamps
-    // this gateway's identity only when the field is absent.
-    if (result._meta) delete result._meta[SERVER_INFO_META_KEY];
-    return result;
-  } finally {
-    if (transport.sessionId) {
-      // The call may already have exhausted its deadline. Allow a bounded
-      // best-effort session shutdown without changing the tool result.
-      cleanupSignal = AbortSignal.timeout(1000);
-      await transport.terminateSession().catch(() => {});
-    }
-    await client.close().catch(() => {});
-  }
 }

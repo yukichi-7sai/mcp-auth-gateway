@@ -6,7 +6,9 @@ import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler, Server } from '@modelcontextprotocol/server';
+import { createMcpHandler, McpServer, Server } from '@modelcontextprotocol/server';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
+import { SkillsExtension, memorySkillFiles } from '@modelcontextprotocol/server/ext/skills';
 import { buildGateway } from '../src/gateway.mjs';
 import { localConfig } from '../scripts/setup.mjs';
 import sample from '../examples/gateway.json' with { type: 'json' };
@@ -15,7 +17,7 @@ import owner from '../examples/speech-owner.json' with { type: 'json' };
 
 const { jwks } = localConfig().config;
 
-async function fixture(t,{forward,upstream,libraryUpstream,speech}={}){
+async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides}={}){
   const reserve=createServer();
   reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
   const port=reserve.address().port;
@@ -34,12 +36,12 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech}={}){
         auth: ['oauth', 'apiKey'],
         apiKeyHashes: { test: createHash('sha256').update(key).digest('hex') }
       },
-      archive: { ...sample.services.library, scope: 'archive:read' }
+      archive: { ...sample.services.library, scope: 'archive:read' }, ...overrides
     },
     oauthClients:[{id:'dev-client',secret,redirectUris:['http://127.0.0.1:40899/callback'],services:['speech', 'library']}]
   };
   const db=new DatabaseSync(':memory:');
-  const server=buildGateway(config,{db,forward:(upstream||libraryUpstream)?undefined:forward??(async (_entry,name,args)=>{seen.push({name,args});return {content:[{type:'text',text:'test result'}]};})});
+  const server=buildGateway(config,{db,forward:(upstream||libraryUpstream||overrides)?undefined:forward??(async (_entry,name,args)=>{seen.push({name,args});return {content:[{type:'text',text:'test result'}]};})});
   server.listen(port,'127.0.0.1');await once(server,'listening');
   t.after(async()=>{await new Promise(r=>server.close(r));db.close();});
   const mcp=(path,token,method,params)=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
@@ -110,7 +112,7 @@ async function authorization(f, service = 'speech', scope = 'speech:send offline
     assert.ok(value);
     return value;
   }
-  async function complete(decision = 'allow') {
+  async function complete(decision = 'allow', checkConsent) {
     const first = await begin();
     assert.match(first.headers.get('location') ?? '', /\/approve\//);
     const login = await next(first);
@@ -120,6 +122,7 @@ async function authorization(f, service = 'speech', scope = 'speech:send offline
     const logged = await request(login.url, form({ nonce: loginToken, password, decision: 'login' }));
     assert.equal(logged.status, 303);
     const consent = await next(await next(logged));
+    if (checkConsent) checkConsent(await consent.clone().text());
     const result = await request(consent.url, form({ nonce: await nonce(consent), decision }));
     assert.equal(result.status, 303);
     const callback = new URL((await next(result)).headers.get('location'));
@@ -313,11 +316,12 @@ test('startup rejects non-local upstreams and requires an object of tool definit
   assert.throws(() => build({ tools: Object.keys(speech.tools) }), /tools must be an object keyed by tool name/);
 });
 
-async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false, modern = false, reply } = {}) {
+async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false, modern = false, reply, factory, resourceReply } = {}) {
   const seen = [], deletes = [], closed = [], requests = [];
   const sessionId = stateful ? randomBytes(16).toString('hex') : undefined;
   let session;
   function makeServer() {
+    if (factory) return factory();
     const mcp = new Server({ name: 'mock-relay', version: '1.0.0' }, { capabilities: { tools: {} } });
     mcp.setRequestHandler('tools/call', async ({ params }) => {
       seen.push(params);
@@ -348,6 +352,7 @@ async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false,
     }
     requests.push({ method: body?.method ?? req.method, path: req.url, headers: req.headers, body });
     if (reply && body?.method === 'tools/call' && req.url === '/mcp') return reply(res, body.id);
+    if (resourceReply && body?.method === 'resources/read') return resourceReply(res, body);
     if (serveModern) return serveModern(req, res, body);
     if (req.method === 'DELETE') {
       deletes.push(req.headers['mcp-session-id']);
@@ -547,3 +552,223 @@ for (const [label, reply] of [
     assert.deepEqual(seen, []);
   });
 }
+
+// Two separate services deliberately share the same tool names and skill URIs.
+async function catalogFixture(t, label, { modern = true, withSkills = true, ...opts } = {}) {
+  const markdown = '---\nname: demo\ndescription: Example ' + label + '\n---\n本文 ' + label + '\r\n';
+  const reference = '参照 ' + label + '\r\n';
+  const binary = Uint8Array.of(0, label.charCodeAt(0), 255);
+  const catalog = withSkills && await SkillsExtension.load(memorySkillFiles({
+    'demo/SKILL.md': markdown, 'demo/references/guide.md': reference, 'demo/assets/blob.bin': binary,
+    'other/SKILL.md': '---\nname: other\ndescription: Second page\n---\n'
+  }), { strict: true, pageSize: 1, cacheHint: { cacheScope: 'public', ttlMs: 60_000 } });
+  const tools = ['first', 'echo'].map(name => ({
+    name, title: name + ' ' + label, description: 'Sample ' + label,
+    inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+    outputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    annotations: { readOnlyHint: true }, _meta: { 'example.org/key': label }
+  }));
+  const factory = () => {
+    const server = new McpServer({ name: 'mock-' + label, version: '1.0.0' }, { capabilities: { tools: {} } });
+    if (catalog) catalog.attach(server);
+    server.server.setRequestHandler('tools/list', async ({ params }) =>
+      params?.cursor ? { tools: tools.slice(1) } : { tools: tools.slice(0, 1), nextCursor: 'page2' });
+    server.server.setRequestHandler('tools/call', async ({ params }) => ({
+      content: [{ type: 'text', text: label + ':' + params.arguments.value }], structuredContent: { id: label }
+    }));
+    return server;
+  };
+  const mock = await mockUpstream(t, { modern, factory, ...opts });
+  const entry = { toolMode: 'all', skills: true, upstream: mock.url + '/mcp', scope: 'catalog:' + label };
+  const count = method => mock.requests.filter(x => x.method === method).length;
+  return { ...mock, label, markdown, reference, binary, entry, tools, count };
+}
+
+async function authorizedClient(t, f, service, entry, version = modernVersion) {
+  const flow = await authorization(f, service, entry.scope);
+  const result = await flow.complete('allow', text => {
+    assert.equal(text.includes('今後追加されるものを含む'), entry.toolMode === 'all');
+    assert.equal(text.includes('スキルとそのファイル'), entry.skills === true);
+  });
+  const token = (await (await flow.exchange(result.get('code'))).json()).access_token;
+  assert.ok(token);
+  const client = new Client({ name: 'reader', version: '1.0.0' }, { versionNegotiation: { mode: version === modernVersion ? { pin: version } : 'legacy' } });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(flow.resource), {
+    requestInit: { headers: { Authorization: 'Bearer ' + token, Cookie: 'fixture=local' } }
+  }));
+  assert.equal(client.getNegotiatedProtocolVersion(), version);
+  return { client, token };
+}
+
+test('all tools and static Skills stay scoped across authenticated services with identical names and URIs', async t => {
+  const a = await catalogFixture(t, 'A'), b = await catalogFixture(t, 'B');
+  const f = await fixture(t, { overrides: { speech: a.entry, library: b.entry } });
+  assert.deepEqual([a.requests.length, b.requests.length], [0, 0]);
+  const first = await authorizedClient(t, f, 'speech', a.entry);
+  const second = await authorizedClient(t, f, 'library', b.entry);
+  assert.equal(a.count('resources/read') + b.count('resources/read'), 0);
+  let sharedUri;
+  for (const [service, mock, current, other] of [['speech', a, first, second], ['library', b, second, first]]) {
+    const { client } = current;
+    const api = new SkillsClient(client);
+    assert.equal(api.supported, true);
+    assert.equal(api.directoryRead, false);
+    assert.equal(client.getServerCapabilities().resources.subscribe, undefined);
+    const before = mock.requests.length;
+    for (const method of ['tools/list', 'tools/call', 'skills/list', 'skills/get', 'resources/read']) {
+      assert.equal((await f.mcp('/mcp/' + service, other.token, method, {})).status, 401);
+      assert.equal((await f.mcp('/mcp/' + service, null, method, {})).status, 401);
+    }
+    assert.equal(mock.requests.length, before);
+    const catalog = await client.listTools();
+    assert.deepEqual(catalog.tools, mock.tools);
+    assert.equal(catalog.cacheScope, 'private');
+    assert.equal(catalog._meta[serverInfoKey].name, 'mcp-auth-gateway-' + service);
+    assert.equal(mock.count('tools/list'), 2);
+    const called = await client.callTool({ name: 'echo', arguments: { value: '一' } });
+    assert.equal(called.content[0].text, mock.label + ':一');
+    assert.equal(called.structuredContent.id, mock.label);
+    assert.equal(called._meta[serverInfoKey].name, 'mcp-auth-gateway-' + service);
+    assert.equal((await client.callTool({ name: 'absent', arguments: { value: 'test' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'echo', arguments: { value: 2 } })).isError, true);
+    assert.equal(mock.count('tools/call'), 1);
+    const listing = await api.list();
+    assert.equal(listing.cacheScope, 'private');
+    assert.equal(listing.ttlMs, 0);
+    assert.deepEqual(listing.skills.map(x => x.frontmatter.name).sort(), ['demo', 'other']);
+    assert.equal(mock.count('skills/list'), 2);
+    const demo = listing.skills.find(x => x.frontmatter.name === 'demo');
+    sharedUri ??= demo.uri;
+    assert.equal(demo.uri, sharedUri);
+    assert.equal(demo.frontmatter.description, 'Example ' + mock.label);
+    const fetched = await api.get(demo.uri);
+    assert.equal(fetched.cacheScope, 'private');
+    assert.deepEqual(fetched.skill, demo);
+    assert.equal(mock.count('skills/get'), 1);
+    assert.equal(mock.count('resources/read'), 0);
+    for (const [ref, expected] of [[demo.uri, mock.markdown], ['references/guide.md', mock.reference], ['assets/blob.bin', mock.binary]]) {
+      const file = await api.read(fetched.skill, ref);
+      const bytes = Buffer.from(expected);
+      assert.equal(file.verified, true);
+      assert.deepEqual(Buffer.from(file.bytes), bytes);
+      const manifest = demo.resources.find(item => item.uri === file.uri);
+      assert.equal(manifest.digest, 'sha256:' + createHash('sha256').update(bytes).digest('hex'));
+      assert.equal(manifest.size, bytes.byteLength);
+    }
+    assert.deepEqual((await client.listResources()).resources, []);
+    assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, []);
+    await assert.rejects(() => api.get('skill://fixtures/missing/SKILL.md'), { code: -32602 });
+    await assert.rejects(() => client.readResource({ uri: 'fixture://example/other.txt' }), { code: -32602, data: { uri: 'fixture://example/other.txt' } });
+    assert.equal(mock.count('skills/get'), 1);
+    assert.equal(mock.count('resources/read'), 3);
+    assert.equal(mock.count('resources/list') + mock.count('resources/templates/list'), 0);
+    for (const { path, headers } of mock.requests) {
+      assert.equal(path, '/mcp');
+      assert.equal(headers.authorization, undefined);
+      assert.equal(headers.cookie, undefined);
+    }
+  }
+});
+
+test('explicit all tools supports a legacy tools-only client; Skills require both opt-in and upstream support', async t => {
+  const a = await catalogFixture(t, 'A', { modern: false });
+  const b = await catalogFixture(t, 'B', { withSkills: false });
+  const speech = { ...a.entry, skills: false };
+  const f = await fixture(t, { overrides: { speech, library: b.entry } });
+  const { client, token } = await authorizedClient(t, f, 'speech', speech, '2025-11-25');
+  assert.equal(new SkillsClient(client).supported, false);
+  assert.equal(client.getServerCapabilities().resources, undefined);
+  assert.deepEqual((await client.listTools()).tools, a.tools);
+  const result = await client.callTool({ name: 'echo', arguments: { value: 'old' } });
+  assert.equal(result.content[0].text, 'A:old');
+  assert.equal(a.count('tools/call'), 1);
+  const before = a.requests.length;
+  for (const [method, params] of [['skills/list', {}], ['resources/read', { uri: 'fixture://example/other.txt' }]]) {
+    const response = await (await f.mcp('/mcp/speech', token, method, params)).json();
+    assert.equal(response.error.code, -32601);
+  }
+  assert.equal(a.requests.length, before);
+  const other = await authorizedClient(t, f, 'library', b.entry);
+  assert.equal(new SkillsClient(other.client).supported, false);
+  assert.equal(other.client.getServerCapabilities().resources, undefined);
+  assert.equal((await other.client.listTools()).tools.length, 2);
+});
+
+test('an allowlist may independently opt into Skills; digest mismatches are not served', async t => {
+  const a = await catalogFixture(t, 'A', { resourceReply: (res, body) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      jsonrpc: '2.0', id: body.id,
+      result: { ttlMs: 0, cacheScope: 'private', resultType: 'complete', contents: [{ uri: body.params.uri, text: '参照 B\r\n' }] }
+    }));
+  } });
+  const library = { ...sample.services.library, skills: true, upstream: a.entry.upstream };
+  const f = await fixture(t, { overrides: { library } });
+  const { client } = await authorizedClient(t, f, 'library', library);
+  assert.deepEqual((await client.listTools()).tools.map(x => x.name), ['find_books']);
+  assert.equal(a.count('tools/list'), 0);
+  const api = new SkillsClient(client);
+  const { skills } = await api.list();
+  const guide = skills.find(x => x.frontmatter.name === 'demo').resources.find(x => x.uri.endsWith('guide.md'));
+  await assert.rejects(() => client.readResource({ uri: guide.uri }), { code: -32603 });
+  assert.equal(a.count('resources/read'), 1);
+});
+
+test('legacy skill-aware reader uses the same private key route and verified catalog', async t => {
+  const mock = await catalogFixture(t, 'L', { modern: false });
+  const key = randomBytes(32).toString('base64url');
+  const speech = { ...mock.entry, auth: ['oauth', 'apiKey'], apiKeyHashes: {
+    test: createHash('sha256').update(key).digest('hex')
+  } };
+  const f = await fixture(t, { overrides: { speech } });
+  const path = '/mcp/speech-key';
+  assert.equal((await f.mcp(path, 'unregistered', 'skills/list')).status, 401);
+  assert.equal(mock.requests.length, 0);
+  const client = new Client({ name: 'legacy-reader', version: '1' }, { versionNegotiation: { mode: 'legacy' } });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(f.origin + path), {
+    requestInit: { headers: { Authorization: 'Bearer ' + key } }
+  }));
+  const api = new SkillsClient(client);
+  assert.equal(api.supported, true);
+  const demo = (await api.list()).skills.find(x => x.frontmatter.name === 'demo');
+  const manifest = await api.get(demo.uri);
+  assert.equal((await api.read(manifest.skill)).text, mock.markdown);
+  assert.equal(mock.count('resources/read'), 1);
+  assert.equal(mock.requests.some(x => x.headers.authorization), false);
+});
+
+test('dynamic skills without a static file list are not published or readable', async t => {
+  const skill = { uri: 'skill://demo/SKILL.md', frontmatter: { name: 'demo', description: 'Example' }, resources: 'dynamic' };
+  const catalog = new SkillsExtension({ strict: true, source: {
+    list: async () => ({ skills: [skill] }), get: async () => skill, read: async () => ({ text: 'sample' })
+  } });
+  const mock = await mockUpstream(t, { modern: true, factory() {
+    const mcp = new McpServer({ name: 'dynamic', version: '1.0.0' });
+    catalog.attach(mcp);
+    return mcp;
+  } });
+  const library = { ...sample.services.library, skills: true, upstream: mock.url + '/mcp' };
+  const f = await fixture(t, { overrides: { library } });
+  const { client } = await authorizedClient(t, f, 'library', library);
+  const api = new SkillsClient(client);
+  assert.deepEqual((await api.list()).skills, []);
+  await assert.rejects(() => api.get(skill.uri), { code: -32602 });
+  await assert.rejects(() => client.readResource({ uri: skill.uri }), { code: -32602 });
+  assert.equal(mock.requests.filter(x => x.method === 'skills/get' || x.method === 'resources/read').length, 0);
+});
+
+test('all-tools sends a side-effecting request at most once and applies the configured call limit', async t => {
+  const mock = await catalogFixture(t, 'A', {
+    reply: (res, id) => res.writeHead(400, { 'Content-Type': 'application/json' }).end(
+      JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32020, message: 'Header mismatch' } }))
+  });
+  const library = { ...mock.entry, limits: { callsPerMinute: 1 } };
+  const f = await fixture(t, { overrides: { library } });
+  const { client } = await authorizedClient(t, f, 'library', library);
+  const params = { name: 'echo', arguments: { value: 'once' } };
+  assert.equal((await client.callTool(params)).isError, true);
+  assert.equal((await client.callTool(params)).isError, true);
+  assert.equal(mock.count('tools/list'), 2);
+  assert.equal(mock.count('tools/call'), 1);
+});

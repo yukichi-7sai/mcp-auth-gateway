@@ -83,8 +83,16 @@ export function readServices(config, origin, local) {
         upstream.origin === origin.origin || Number(upstream.port) === config.port) {
       throw new Error('Upstream must be a separate loopback HTTP MCP endpoint');
     }
-    if (!record(entry.tools)) throw new Error('tools must be an object keyed by tool name: ' + id);
-    checkFields(entry, ['label', 'scope', 'upstream', 'tools', 'auth', 'apiKeyHashes', 'limits'], id);
+    checkFields(entry, ['label', 'scope', 'upstream', 'toolMode', 'tools', 'skills', 'auth', 'apiKeyHashes', 'limits'], id);
+    const { toolMode = 'allowlist', skills = false } = entry;
+    if (typeof skills !== 'boolean') throw new Error('skills must be a boolean: ' + id);
+    if (toolMode === 'all') {
+      if (Object.hasOwn(entry, 'tools')) throw new Error('toolMode all cannot be combined with tools: ' + id);
+    } else {
+      if (toolMode !== 'allowlist') throw new Error('Invalid toolMode: ' + id);
+      if (!record(entry.tools)) throw new Error('tools must be an object keyed by tool name: ' + id);
+      if (!Object.keys(entry.tools).length) throw new Error('Missing tool allowlist: ' + id);
+    }
     const { auth = ['oauth'], label = id, scope = 'mcp:' + id, apiKeyHashes = {} } = entry;
     if (!nonempty(label) || typeof scope !== 'string' || !/^[a-zA-Z0-9:_./-]{1,128}$/.test(scope) ||
         ['openid', 'offline_access'].includes(scope)) throw new Error('Invalid service label or scope: ' + id);
@@ -98,8 +106,7 @@ export function readServices(config, origin, local) {
       if (!idRE.test(key) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid key hashes');
       if (!local && key === 'local-test') throw new Error('The local-test key is only valid for local development');
     }
-    if (!Object.keys(entry.tools).length) throw new Error('Missing tool allowlist: ' + id);
-    const tools = new Map(Object.entries(entry.tools).map(([name, tool]) => [name, compileTool(name, tool, ajv)]));
+    const tools = new Map(Object.entries(entry.tools ?? {}).map(([name, tool]) => [name, compileTool(name, tool, ajv)]));
     const path = '/mcp/' + id;
     resources.set(id, {
       id, label, scope, path, uri: origin.origin + path, entry, tools, keys,

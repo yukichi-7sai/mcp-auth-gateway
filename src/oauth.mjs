@@ -49,6 +49,9 @@ function approvalPage(res, client, resource, login, nonce, callback) {
     'Referrer-Policy': 'strict-origin',
     'Content-Security-Policy': "default-src 'none'; " + action + "; frame-ancestors 'none'; base-uri 'none'"
   });
+  const permissions = resource.entry.toolMode === 'all'
+    ? ['上流のすべてのツール（今後追加されるものを含む）'] : [...resource.tools.keys()];
+  if (resource.entry.skills) permissions.push('スキルとそのファイルの読み取り');
   const controls = login
     ? '<label>管理者パスワード <input type="password" name="password" required autocomplete="current-password"></label> <button name="decision" value="login">ログイン</button>'
     : '<button name="decision" value="allow">許可</button> <button name="decision" value="deny">拒否</button>';
@@ -56,7 +59,7 @@ function approvalPage(res, client, resource, login, nonce, callback) {
     '<title>MCP アクセス許可</title><h1>' + (login ? '管理者ログイン' : 'アクセスの確認') + '</h1>' +
     '<p>' + escapeHTML(client.client_name) + ' → ' + escapeHTML(resource.label) + '</p>' +
     '<p>' + escapeHTML(resource.scope) + '</p>' +
-    (login ? '' : '<ul>' + [...resource.tools.keys()].map(name => '<li>' + escapeHTML(name) + '</li>').join('') + '</ul>') +
+    (login ? '' : '<ul>' + permissions.map(name => '<li>' + escapeHTML(name) + '</li>').join('') + '</ul>') +
     '<form method="post"><input type="hidden" name="nonce" value="' + nonce + '">' + controls + '</form></html>');
 }
 

@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { buildGateway } from '../src/gateway.mjs';
 import { localConfig, productionConfig, saveConfig } from '../scripts/setup.mjs';
 import sample from '../examples/gateway.json' with { type: 'json' };
+import catalogs from '../examples/all-tools.json' with { type: 'json' };
 import speech from '../examples/speech.json' with { type: 'json' };
 
 const local = localConfig();
@@ -141,11 +142,37 @@ test('ambiguous service routes and unsafe or incomplete tool configs fail at sta
   }
   assert.throws(() => build({ ...service, unexpected: true }), /unknown settings/);
   assert.throws(() => build({ ...service, tools: {} }), /allowlist/);
-  const tool = service.tools.find_books;
+  const { tools, ...withoutTools } = service;
+  assert.throws(() => build(withoutTools), /tools must be an object/);
+  assert.throws(() => build({ ...withoutTools, skills: true }), /tools must be an object/);
+  for (const toolMode of ['ALL', 'auto', null, true]) {
+    assert.throws(() => build({ ...service, toolMode }), /Invalid toolMode/);
+  }
+  for (const tools of [service.tools, {}, null]) {
+    assert.throws(() => build({ ...service, toolMode: 'all', tools }), /cannot be combined/);
+  }
+  for (const skills of ['true', 1, null, {}]) {
+    assert.throws(() => build({ ...service, skills }), /skills must be a boolean/);
+  }
+  const tool = tools.find_books;
   const change = values => build({ ...service, tools: { search: { ...tool, ...values } } });
   assert.throws(() => change({ fixedArguments: { title: 'test' } }), /Fixed/);
   assert.throws(() => change({ inputSchema: { type: 'object', properties: {} } }), /closed/);
   assert.throws(() => change({ upstreamURL: 'unused' }), /unknown settings/);
+});
+
+test('all-tools production template retains separate service grants without enabling key access', async t => {
+  const { config } = productionConfig('https://gateway.example.org', catalogs);
+  const call = await fixture(t, config);
+  assert.deepEqual(config.oauthClients.map(c => c.services), [['library'], ['archive']]);
+  for (const id of ['library', 'archive']) {
+    const path = '/mcp/' + id;
+    assert.equal((await call(path, { method: 'POST' })).status, 401);
+    assert.equal((await call(path + '-key', { method: 'POST' })).status, 404);
+    const meta = (await call('/.well-known/oauth-protected-resource' + path)).json();
+    assert.equal(meta.resource, config.origin + path);
+    assert.deepEqual(meta.scopes_supported, [id + ':use']);
+  }
 });
 
 test('local keys cannot follow a config into production, even without an environment label', () => {

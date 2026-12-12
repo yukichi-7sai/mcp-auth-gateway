@@ -1,0 +1,31 @@
+{
+  "services": {
+    "library": {
+      "label": "Library tools and skills",
+      "upstream": "http://127.0.0.1:18875/mcp",
+      "scope": "library:use",
+      "auth": ["oauth"],
+      "toolMode": "all",
+      "skills": true
+    },
+    "archive": {
+      "label": "Archive tools",
+      "upstream": "http://127.0.0.1:18876/mcp",
+      "scope": "archive:use",
+      "auth": ["oauth"],
+      "toolMode": "all"
+    }
+  },
+  "oauthClients": [
+    {
+      "id": "library-client",
+      "redirectUris": ["https://library-client.example.org/callback"],
+      "services": ["library"]
+    },
+    {
+      "id": "archive-client",
+      "redirectUris": ["https://archive-client.example.org/callback"],
+      "services": ["archive"]
+    }
+  ]
+}
