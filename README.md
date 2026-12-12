@@ -17,6 +17,8 @@ MCP client → HTTPS reverse proxy → 127.0.0.1:18873 → local MCP servers
 
 MCP TypeScript SDK v2 を使用します。2026-07-28 では `initialize` やセッション ID は不要です。従来の `initialize` を使うクライアントも同じ URL で利用できます。上流はクライアント側とは独立に新旧の仕様を判定します。[通信方式と互換性](docs/design.md#通信方式と互換性)を参照してください。
 
+外部に公開する前に、[セキュリティ上の注意](SECURITY.md)と[設計・運用ガイド](docs/design.md)を確認してください。実際の設定ファイルや認証情報はリポジトリの外で管理します。
+
 ## 動作確認
 
 Node.js 24 以降と npm を使用します。常駐実行にはファイル権限を検査できる macOS または Linux を想定しています。
@@ -118,3 +120,7 @@ MCP_GATEWAY_CONFIG="$HOME/.config/mcp-auth-gateway-production/config.json" npm s
 動的登録はローカルの模擬クライアントで確認しています。Gemini の画面で戻り先を事前に取得できるか、実際の登録要求に含まれる項目、URL の入力だけで接続できるかは未確認です。詳細は[動的登録の条件と制限](docs/design.md#gemini-用の動的登録)を参照してください。
 
 設定項目、互換性、認証フロー、運用上の制約は [設計・運用ガイド](docs/design.md) にまとめています。
+
+## ライセンス
+
+このプロジェクトは [MIT License](LICENSE) で配布します。コピーや再配布の際は、著作権表示と許諾文を含めてください。依存パッケージには、それぞれのライセンスが適用されます。
