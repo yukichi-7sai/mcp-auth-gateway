@@ -1,7 +1,6 @@
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { specTypeSchemas } from '@modelcontextprotocol/server';
-import legacy from '../config/legacy.json' with { type: 'json' };
 
 export const idRE = /^[a-z][a-z0-9-]{0,47}$/;
 const toolRE = /^[a-zA-Z0-9_.-]{1,128}$/;
@@ -18,33 +17,6 @@ export function gatewayOrigin(config) {
     throw new Error('Use a separate production config for HTTPS and a local config for HTTP');
   }
   return { origin, local };
-}
-
-// Array-based configurations are resolved exclusively against the original closed allowlists.
-function expandLegacy(id, entry) {
-  const template = legacy[id];
-  const names = entry.tools;
-  if (!Object.hasOwn(legacy, id) || !names.length || new Set(names).size !== names.length ||
-      names.some(name => typeof name !== 'string' || !Object.hasOwn(template.tools, name))) {
-    throw new Error('Unknown legacy tool allowlist. Use a tools object to define a new service');
-  }
-  checkFields(entry, ['upstream', 'tools', 'apiKeyHashes', ...(template.fixedFields ?? [])], id);
-  const fixedArguments = {};
-  for (const field of template.fixedFields ?? []) {
-    if (!Object.hasOwn(entry, field)) continue;
-    if (!nonempty(entry[field])) throw new Error('Invalid fixed argument: ' + field);
-    fixedArguments[field] = entry[field];
-  }
-  const auth = template.auth.filter(method => method !== 'apiKey' || Object.keys(entry.apiKeyHashes ?? {}).length);
-  return {
-    upstream: entry.upstream, apiKeyHashes: entry.apiKeyHashes, auth,
-    scope: template.scope, label: template.label, limits: template.limits,
-    tools: Object.fromEntries(names.map(name => {
-      const tool = structuredClone(template.tools[name]);
-      for (const field of Object.keys(fixedArguments)) delete tool.inputSchema.properties[field];
-      return [name, { ...tool, fixedArguments }];
-    }))
-  };
 }
 
 function checkFields(value, allowed, where) {
@@ -102,16 +74,16 @@ export function readServices(config, origin, local) {
   const ajv = new Ajv2020({ ownProperties: true, addUsedSchema: false, strict: true });
   addFormats(ajv);
   const resources = new Map();
-  for (const [id, raw] of Object.entries(config.services)) {
-    if (!idRE.test(id) || id.endsWith('-key') || !record(raw)) throw new Error('Invalid service id or entry: ' + id);
-    if (typeof raw.upstream !== 'string' || !URL.canParse(raw.upstream)) throw new Error('Invalid upstream URL: ' + id);
-    const upstream = new URL(raw.upstream);
+  for (const [id, entry] of Object.entries(config.services)) {
+    if (!idRE.test(id) || id.endsWith('-key') || !record(entry)) throw new Error('Invalid service id or entry: ' + id);
+    if (typeof entry.upstream !== 'string' || !URL.canParse(entry.upstream)) throw new Error('Invalid upstream URL: ' + id);
+    const upstream = new URL(entry.upstream);
     if (upstream.protocol !== 'http:' || upstream.hostname !== '127.0.0.1' || !upstream.port ||
         upstream.username || upstream.password || upstream.search || upstream.hash ||
         upstream.origin === origin.origin || Number(upstream.port) === config.port) {
       throw new Error('Upstream must be a separate loopback HTTP MCP endpoint');
     }
-    const entry = Array.isArray(raw.tools) ? expandLegacy(id, raw) : raw;
+    if (!record(entry.tools)) throw new Error('tools must be an object keyed by tool name: ' + id);
     checkFields(entry, ['label', 'scope', 'upstream', 'tools', 'auth', 'apiKeyHashes', 'limits'], id);
     const { auth = ['oauth'], label = id, scope = 'mcp:' + id, apiKeyHashes = {} } = entry;
     if (!nonempty(label) || typeof scope !== 'string' || !/^[a-zA-Z0-9:_./-]{1,128}$/.test(scope) ||
@@ -126,7 +98,7 @@ export function readServices(config, origin, local) {
       if (!idRE.test(key) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid key hashes');
       if (!local && key === 'local-test') throw new Error('The local-test key is only valid for local development');
     }
-    if (!record(entry.tools) || !Object.keys(entry.tools).length) throw new Error('Missing tool allowlist: ' + id);
+    if (!Object.keys(entry.tools).length) throw new Error('Missing tool allowlist: ' + id);
     const tools = new Map(Object.entries(entry.tools).map(([name, tool]) => [name, compileTool(name, tool, ajv)]));
     const path = '/mcp/' + id;
     resources.set(id, {

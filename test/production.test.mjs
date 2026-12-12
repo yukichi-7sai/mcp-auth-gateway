@@ -127,8 +127,8 @@ test('API key access is explicit and cannot silently enable OAuth-only tools', a
   const apiKeyHashes = config.services.speech.apiKeyHashes;
   const service = { ...sample.services.library, apiKeyHashes };
   assert.throws(() => buildGateway({ ...config, services: { library: service } }), /apiKey auth/);
-  const legacy = { upstream: service.upstream, tools: ['steam_summary'], apiKeyHashes };
-  assert.throws(() => buildGateway({ ...config, services: { 'game-achievements': legacy } }), /apiKey auth/);
+  const defaults = { ...service, auth: undefined };
+  assert.throws(() => buildGateway({ ...config, services: { library: defaults } }), /apiKey auth/);
 });
 
 test('ambiguous service routes and unsafe or incomplete tool configs fail at startup', () => {
@@ -139,10 +139,7 @@ test('ambiguous service routes and unsafe or incomplete tool configs fail at sta
   for (const limits of [null, { callsPerMinute: 0 }, { maxConcurrent: 0 }, { minIntervalMs: null }, { requestsPerMinute: -1 }]) {
     assert.throws(() => build({ ...service, limits }), /limit/);
   }
-  for (const connectionName of [null, ' ', 123]) {
-    const speech = { upstream: service.upstream, connectionName, tools: ['appdock_speech_speak'] };
-    assert.throws(() => build(speech, 'speech'), /Invalid fixed argument/);
-  }
+  assert.throws(() => build({ ...service, unexpected: true }), /unknown settings/);
   assert.throws(() => build({ ...service, tools: {} }), /allowlist/);
   const tool = service.tools.find_books;
   const change = values => build({ ...service, tools: { search: { ...tool, ...values } } });
@@ -151,17 +148,11 @@ test('ambiguous service routes and unsafe or incomplete tool configs fail at sta
   assert.throws(() => change({ upstreamURL: 'unused' }), /unknown settings/);
 });
 
-test('local keys cannot follow a config into production, including old unmarked configs', () => {
+test('local keys cannot follow a config into production, even without an environment label', () => {
   const origin = 'https://gateway.example.org:10000';
   assert.throws(() => buildGateway({ ...local.config, origin }), /separate production/);
-  const legacy = {
-    ...local.config, environment: undefined, origin,
-    services: { speech: {
-      upstream: 'http://127.0.0.1:18874/mcp', connectionName: 'local-test',
-      tools: ['appdock_speech_speak'], apiKeyHashes: local.config.services.speech.apiKeyHashes
-    } }
-  };
-  assert.throws(() => buildGateway(legacy), /local-test key/);
+  const unmarked = { ...local.config, environment: undefined, origin };
+  assert.throws(() => buildGateway(unmarked), /local-test key/);
   assert.throws(() => productionConfig(origin, { ...sample, services: local.config.services }), /OAuth-only/);
 });
 

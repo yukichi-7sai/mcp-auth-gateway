@@ -10,6 +10,7 @@ import { createMcpHandler, Server } from '@modelcontextprotocol/server';
 import { buildGateway } from '../src/gateway.mjs';
 import { localConfig } from '../scripts/setup.mjs';
 import sample from '../examples/gateway.json' with { type: 'json' };
+import standard from '../examples/speech.json' with { type: 'json' };
 import owner from '../examples/speech-owner.json' with { type: 'json' };
 
 const { jwks } = localConfig().config;
@@ -27,8 +28,13 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech}={}){
     origin,jwks,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
     services:{
       library: { ...sample.services.library, upstream: libraryUpstream ?? sample.services.library.upstream },
-      speech:speech??{upstream:upstream??'http://127.0.0.1:18765/mcp',connectionName:'test-target',tools:['appdock_speech_speak'],apiKeyHashes:{test:createHash('sha256').update(key).digest('hex')}},
-      'game-achievements':{upstream:'http://127.0.0.1:18766/mcp',tools:['steam_summary']}
+      speech: speech ?? {
+        ...standard.services.speech,
+        upstream: upstream ?? standard.services.speech.upstream,
+        auth: ['oauth', 'apiKey'],
+        apiKeyHashes: { test: createHash('sha256').update(key).digest('hex') }
+      },
+      archive: { ...sample.services.library, scope: 'archive:read' }
     },
     oauthClients:[{id:'dev-client',secret,redirectUris:['http://127.0.0.1:40899/callback'],services:['speech', 'library']}]
   };
@@ -46,19 +52,19 @@ test('fixed key is service-specific and only allowed tools and args are forwarde
   assert.equal((await mcp(path,null,'tools/list')).status,401);
   assert.equal((await mcp(path,'wrong','tools/list')).status,401);
   assert.equal((await mcp('/mcp/speech',key,'tools/list')).status,401);
-  assert.equal((await mcp('/mcp/game-achievements-key',key,'tools/list')).status,404);
+  assert.equal((await mcp('/mcp/archive-key',key,'tools/list')).status,404);
   assert.equal((await fetch(origin+'/not-published')).status,404);
   const listed=await (await mcp(path,key,'tools/list')).json();
   assert.deepEqual(listed.result.tools.map(x=>x.name),['appdock_speech_speak']);
   assert.equal(Object.hasOwn(listed.result.tools[0].inputSchema.properties, 'connectionName'), false);
-  for(const [name,args] of [['steam_summary',{}],['appdock_speech_speak',{text:'ok',connectionName:'other'}],['appdock_speech_speak',{text:' '}]]){
+  for(const [name,args] of [['find_books',{}],['appdock_speech_speak',{text:'ok',connectionName:'other'}],['appdock_speech_speak',{text:' '}]]){
     const r=await (await mcp(path,key,'tools/call',{name,arguments:args})).json();
     assert.equal(r.result.isError,true);
   }
   const text = '長'.repeat(401);
   const r=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text}})).json();
   assert.equal(r.result.structuredContent.accepted,true);
-  assert.deepEqual(seen,[{name:'appdock_speech_speak',args:{text,connectionName:'test-target'}}]);
+  assert.deepEqual(seen,[{name:'appdock_speech_speak',args:{text,connectionName:'example-connection'}}]);
   const busy=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'second'}})).json();
   assert.equal(busy.result.isError,true);
   assert.equal((await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'x'.repeat(18000)}})).status,413);
@@ -138,7 +144,7 @@ test('pre-registered OAuth client with PKCE, owner login, explicit consent, acce
   const metadata = await (await fetch(origin + '/.well-known/oauth-protected-resource/mcp/speech')).json();
   assert.equal(metadata.resource, resource);
   assert.deepEqual(metadata.scopes_supported, ['speech:send']);
-  const denied = await begin({ ...query, resource: origin + '/mcp/game-achievements' });
+  const denied = await begin({ ...query, resource: origin + '/mcp/archive' });
   assert.equal(new URL(denied.headers.get('location')).searchParams.get('error'), 'invalid_target');
   const code = (await complete()).get('code');
   assert.ok(code);
@@ -147,7 +153,7 @@ test('pre-registered OAuth client with PKCE, owner login, explicit consent, acce
   const payload = await tokens.json();
   assert.ok(payload.access_token && payload.refresh_token);
   assert.equal((await mcp('/mcp/speech', payload.access_token, 'tools/list')).status, 200);
-  assert.equal((await mcp('/mcp/game-achievements', payload.access_token, 'tools/list')).status, 401);
+  assert.equal((await mcp('/mcp/archive', payload.access_token, 'tools/list')).status, 401);
   const refreshed = await fetch(meta.token_endpoint, tokenForm({
     grant_type: 'refresh_token', refresh_token: payload.refresh_token,
     resource, client_id: 'dev-client', client_secret: secret
@@ -265,16 +271,6 @@ test('owner speech forwards independent calls in parallel and permits immediate 
   for (let i = 0; i < 31; i++) assert.equal((await f.call({ text: 'test' })).structuredContent.accepted, true);
 });
 
-test('an omitted legacy destination allows caller selection but keeps the public rate policy', async t => {
-  const speech = { upstream: owner.services.speech.upstream, tools: ['appdock_speech_speak'] };
-  const f = await speechFixture(t, { speech });
-  assert.equal((await f.list()).tools[0].inputSchema.properties.connectionName.type, 'string');
-  const args = { text: 'ok', connectionName: 'room-b' };
-  assert.equal((await f.call(args)).structuredContent.accepted, true);
-  assert.deepEqual(f.seen[0].args, args);
-  assert.equal((await f.call(args)).isError, true);
-});
-
 for (const override of [{ callsPerMinute: 1 }, { minIntervalMs: 10000 }]) {
   test('an explicit speech limit still applies: ' + Object.keys(override)[0], async t => {
     const speech = structuredClone(owner.services.speech);
@@ -307,11 +303,14 @@ test('an explicit concurrency limit applies only while a call is in flight', { t
   assert.equal((await f.call({ text: 'third' })).structuredContent.accepted, true);
 });
 
-test('startup rejects non-local upstreams and unknown tools',()=>{
-  const base={origin:'http://127.0.0.1:18873',cookieKey:'a'.repeat(64),passwordHash:'a'.repeat(32)+':'+ 'b'.repeat(128)};
-  const build=(upstream,tools)=>buildGateway({...base,services:{speech:{upstream,tools,connectionName:'fixture'}}});
-  assert.throws(()=>build('https://example.com/mcp',['appdock_speech_speak']),/loopback/);
-  assert.throws(()=>build('http://127.0.0.1:18765/mcp',['unknown']),/allowlist/);
+test('startup rejects non-local upstreams and requires an object of tool definitions', () => {
+  const speech = standard.services.speech;
+  const build = changes => buildGateway({
+    origin: 'http://127.0.0.1:18873',
+    services: { speech: { ...speech, ...changes } }
+  });
+  assert.throws(() => build({ upstream: 'https://example.com/mcp' }), /loopback/);
+  assert.throws(() => build({ tools: Object.keys(speech.tools) }), /tools must be an object keyed by tool name/);
 });
 
 async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false, modern = false, reply } = {}) {
@@ -377,7 +376,7 @@ test('end-to-end gateway forwards speech to a separate mock MCP HTTP server',asy
   const r=await f.mcp('/mcp/speech-key',f.key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'fixture message'}});
   const result=await r.json();
   assert.equal(result.result.structuredContent?.accepted,true,JSON.stringify(result));
-  assert.deepEqual(seen,[{name:'appdock_speech_speak',arguments:{text:'fixture message',connectionName:'test-target'}}]);
+  assert.deepEqual(seen,[{name:'appdock_speech_speak',arguments:{text:'fixture message',connectionName:'example-connection'}}]);
   assert.deepEqual(deletes, [], 'stateless upstreams receive no session cleanup request');
   assert.deepEqual(requests.filter(x => x.body).map(x => x.method),
     ['server/discover', 'initialize', 'notifications/initialized', 'tools/call']);
@@ -473,7 +472,7 @@ test('modern requests need no initialize; the same key, policy and body limits s
   assert.deepEqual(f.seen, []);
   const result = await (await modernPost(f, 'tools/call', args)).json();
   assert.equal(result.result.structuredContent.accepted, true);
-  assert.deepEqual(f.seen, [{ name, args: { text: 'test', connectionName: 'test-target' } }]);
+  assert.deepEqual(f.seen, [{ name, args: { text: 'test', connectionName: 'example-connection' } }]);
   assert.equal((await (await modernPost(f, 'tools/call', args)).json()).result.isError, true);
 });
 
