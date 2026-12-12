@@ -48,9 +48,12 @@ export function productionConfig(origin, template) {
       oauthClients.some(c => Object.hasOwn(c, 'secret'))) {
     throw new Error('Supply clients without secrets or a dynamic registration profile');
   }
+  // Validate coverage against the resolved profiles; preserve the omitted
+  // services field in config.json so later OAuth entries follow the same rule.
+  const dynamicTargets = new Set(profiles.flatMap(profile => profile.services));
   for (const [id, service] of Object.entries(services ?? {})) {
     if (service.apiKeyHashes !== undefined || service.auth?.includes('apiKey') ||
-        (!oauthClients.some(client => client.services?.includes(id)) && !profiles.some(profile => profile.services.includes(id)))) {
+        (!oauthClients.some(client => client.services?.includes(id)) && !dynamicTargets.has(id))) {
       throw new Error('Production setup expects OAuth-only services, each assigned to a client');
     }
   }

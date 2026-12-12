@@ -26,7 +26,6 @@
     }
   },
   "geminiRegistration": {
-    "redirectUris": ["https://oauth-redirect.googleusercontent.com/r/example-client"],
-    "services": ["library"]
+    "redirectUris": ["https://oauth-redirect.googleusercontent.com/r/example-client"]
   }
 }

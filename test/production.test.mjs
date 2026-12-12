@@ -255,7 +255,7 @@ test('Gemini registration requires a complete, distinct OAuth profile and explic
     ['https://oauth-redirect.googleusercontent.com/w/example-client'],
     [callback + '#section'], [callback + '?callback=example']
   ]) assert.throws(() => change({ redirectUris }), /exact Google HTTPS callbacks/);
-  for (const services of [[], ['library', 'library'], ['example'], 'library']) {
+  for (const services of [null, [], ['library', 'library'], ['example'], 'library']) {
     assert.throws(() => change({ services }), /distinct OAuth services/);
   }
   assert.throws(() => change({ enabled: true }), /Invalid geminiRegistration/);
@@ -272,11 +272,26 @@ test('Gemini registration requires a complete, distinct OAuth profile and explic
   assert.deepEqual(change({ redirectUris }).config.geminiRegistration.redirectUris, redirectUris);
 });
 
+test('DCR setup preserves implicit service selection and rejects ambiguous or missing OAuth targets', () => {
+  const origin = 'https://gateway.example.org';
+  const services = { ...gemini.services, ...speech.services };
+  const profiles = { geminiRegistration: { googleProductionCallbacks: true }, chatgptRegistration: {}, claudeRegistration: {} };
+  const { config } = productionConfig(origin, { services, ...profiles });
+  for (const [key, profile] of Object.entries(profiles)) assert.deepEqual(config[key], profile);
+  assert.throws(() => productionConfig(origin, {
+    services: { ...services, other: services.library }, ...profiles
+  }), /distinct service scopes/);
+  assert.throws(() => productionConfig(origin, {
+    services, chatgptRegistration: { services: ['speech'] }
+  }), /each assigned/);
+  assert.throws(() => productionConfig(origin, { services }), /Supply clients/);
+});
+
 test('ChatGPT DCR production setup is opt-in and exposes discovery only for authorized services', async t => {
   const origin = 'https://gateway.example.org';
   const chatgptRegistration = { services: ['speech'] };
   const setup = profile => productionConfig(origin, { services: speech.services, chatgptRegistration: profile });
-  for (const profile of [null, true, {}, { services: [] }, { services: ['library'] },
+  for (const profile of [null, true, { services: null }, { services: [] }, { services: ['library'] },
     { services: ['speech', 'speech'] }, { ...chatgptRegistration, redirectUris: ['https://example.org/'] }]) {
     assert.throws(() => setup(profile), /chatgptRegistration/);
   }
@@ -310,7 +325,7 @@ test('Claude production profile accepts OAuth service IDs only', async t => {
   const origin = 'https://gateway.example.org';
   const profile = { services: ['speech'] };
   const setup = claudeRegistration => productionConfig(origin, { services: speech.services, claudeRegistration });
-  for (const fields of [null, {}, { services: ['unknown'] }, { ...profile, redirectUris: ['https://example.org/'] }]) {
+  for (const fields of [null, { services: null }, { services: [] }, { services: ['unknown'] }, { ...profile, redirectUris: ['https://example.org/'] }]) {
     assert.throws(() => setup(fields), /claudeRegistration/);
   }
   const { config } = setup(profile);

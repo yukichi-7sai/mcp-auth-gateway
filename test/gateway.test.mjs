@@ -1332,3 +1332,50 @@ test('Claude can join Gemini and ChatGPT without changing existing registrations
     assert.equal(response.status, 200);
   }
 });
+
+test('DCR defaults offer all OAuth entries but grant only the selected MCP URL for each provider', async t => {
+  const f = await fixture(t, {
+    geminiRegistration: { googleProductionCallbacks: true }, chatgptRegistration: {}, claudeRegistration: {},
+    overrides: {
+      archive: { ...sample.services.library, scope: 'archive:read', auth: ['apiKey'],
+        apiKeyHashes: { test: randomBytes(32).toString('hex') } }
+    }
+  });
+  const entries = [
+    { id: 'library', scope: 'library:read', tool: 'find_books' },
+    { id: 'speech', scope: 'speech:send', tool: 'appdock_speech_speak' }
+  ];
+  for (const callback of [googleCallback, chatgptCallback, claudeCallback]) {
+    const body = { ...chatgptRequest, redirect_uris: [callback] };
+    assert.equal((await register(f, { ...body, scope: 'archive:read' })).status, 400);
+    const created = await register(f, body);
+    assert.equal(created.status, 201);
+    const client = await created.json();
+    const advertised = client.scope.split(' ').filter(s => !['openid', 'offline_access'].includes(s));
+    assert.deepEqual(advertised.sort(), ['library:read', 'speech:send']);
+    const granted = new Map();
+    for (const entry of entries) {
+      const flow = await authorization(f, entry.id, entry.scope, client);
+      const ambiguous = await flow.begin({ ...flow.query, scope: 'library:read speech:send' });
+      const rejected = new URL(ambiguous.headers.get('location')).searchParams;
+      assert.ok(rejected.has('error') && !rejected.has('code'));
+      const result = await flow.complete('allow', html => {
+        assert.ok(html.includes(flow.resource) && html.includes(entry.scope) && html.includes(entry.tool));
+        assert.ok(!html.includes(entries.find(other => other !== entry).tool));
+      });
+      const exchange = await flow.exchange(result.get('code'));
+      assert.equal(exchange.status, 200);
+      const token = await exchange.json();
+      assert.equal(token.scope, entry.scope);
+      granted.set(entry, token.access_token);
+    }
+    for (const [entry, token] of granted) {
+      for (const target of entries) {
+        const response = await f.mcp('/mcp/' + target.id, token, 'tools/list');
+        assert.equal(response.status, target === entry ? 200 : 401);
+        if (target === entry) assert.deepEqual((await response.json()).result.tools.map(t => t.name), [entry.tool]);
+      }
+      assert.equal((await f.mcp('/mcp/archive-key', token, 'tools/list')).status, 401);
+    }
+  }
+});

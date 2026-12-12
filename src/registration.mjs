@@ -18,7 +18,11 @@ const lifetime = 30 * 86400;
 const claudeCallback = 'https://claude.ai/api/mcp/auth_callback';
 const chatgptCallback = 'https://chatgpt.com/connector_platform_oauth_redirect';
 
-function policyFor(key, platform, services, resources, callbacks, acceptsCallbacks) {
+function policyFor(key, platform, serviceIds, resources, callbacks, acceptsCallbacks) {
+  // Omission expands the choices for consent, never the grant itself.
+  const services = serviceIds === undefined
+    ? [...resources.values()].filter(r => r.oauth).map(r => r.id)
+    : serviceIds;
   if (!unique(services) || services.some(id => !resources.get(id)?.oauth)) {
     throw new Error('Specify distinct OAuth services in ' + key + '.services');
   }
