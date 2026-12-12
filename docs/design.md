@@ -28,6 +28,7 @@
 | `port` | ローカルの待受ポート。1024〜65535。既定は 18873。公開ポートとは独立 |
 | `services` | サービス ID をキーとするオブジェクト。小文字の英字で始まり、英小文字、数字、ハイフンを使用可能。48文字以内。末尾の `-key` は予約済み |
 | `oauthClients` | 手動登録するクライアントごとの `id`、任意の表示名 `name`、完全な許可 URL の配列 `redirectUris`、許可するサービス ID の配列 `services` |
+| `chatgptRegistration` | 任意。対象 `services` を指定。ChatGPT の固定コールバックのみ。省略時は無効 |
 | `geminiRegistration` | 任意。対象 `services` と、`redirectUris` または明示的な `googleProductionCallbacks: true`。省略時は無効 |
 
 生成後の設定には `environment`、`origin`、`passwordHash`、`cookieKey`、`jwks`、手動登録した各クライアントの `secret` も含まれます。ローカル用は `http://127.0.0.1:<port>`、本番用は正規化された HTTPS origin を使用します。末尾スラッシュやサブパスは付けません。手動でクライアントを追加する場合、`secret` には安全な乱数を base64url 形式で32〜128文字にした値を用います。
@@ -103,6 +104,15 @@
 
 MCP 本文は16 KiB、承認フォームは4 KiB、上流通信は要求ごとに仕様の判定から一覧の取得・実行・読み取りまで合計5秒です。旧仕様の上流がセッション ID を返したときだけ、成功・失敗・タイムアウトを問わず終了用の DELETE を別枠で最大1秒試みます。終了が未対応または時間切れでも、得られたツール結果は変更しません。上限超過時の待ち行列や自動再送はありません。HTTP リクエストの上限超過は 429、ツール呼び出しの混雑は MCP の `isError` で返します。
 
+## ChatGPT 用の動的登録
+
+`chatgptRegistration` に `{"services":["speech"]}` のように、既存の OAuth サービス ID を重複なく指定します。サービスごとに異なるスコープが必要です。許可する接続先は [OpenAI の固定コールバック](https://developers.openai.com/plugins/build/auth#redirect-url) `https://chatgpt.com/connector_platform_oauth_redirect` の1件だけで、末尾のスラッシュやクエリを含む別の URI は登録できません。CIMD を案内せず、クライアント申告の URL からメタデータを取得しません。
+
+有効な動的登録プロファイルは同じ `/register`、登録数とリクエスト数の上限を共有します。申告名ではなく戻り先の完全一致で適用先を決め、登録済みクライアントにはそのプロファイルで許可したサービスだけを割り当てます。後からサービスを追加する場合は、設定変更・再起動後に対象プロファイルを再登録し、接続ごとに許可します。片方のプロファイルだけを追加・変更・削除しても、もう片方の登録・認可は変わりません。
+
+- `scope` を省略した登録では、対象サービスのスコープと `openid`、更新トークンを要求する場合は `offline_access` を含めます。認可時は対象サービス1件の `resource` と対応するスコープ、PKCE S256 が必要です。トークンの対象はそのサービスに限定されます。
+- 認可サーバーのメタデータに `authorization_response_iss_parameter_supported: true` を掲載し、登録先への認可応答には成功・拒否・エラーいずれも公開 `issuer` と完全一致する `iss` を返します。トークンの発行、認可の有効期限、申告名の扱いは Gemini と共通です。
+
 ## Gemini 用の動的登録
 
 [Google の OAuth 2.1 ガイド](https://developers.google.com/connected-apps/mcp/oauth)と[開発者モード](https://developers.google.com/connected-apps/mcp/dev-mode/usage)に合わせ、[RFC 7591](https://www.rfc-editor.org/rfc/rfc7591.html) の登録機能を限定して提供します。汎用のクライアント登録や登録内容の取得・変更・削除 API は公開しません。
@@ -122,7 +132,7 @@ MCP 本文は16 KiB、承認フォームは4 KiB、上流通信は要求ごと�
 
 1. 管理者が対象アプリの戻り先を**完全な URL**で確認してから設定します。ホストは `oauth-redirect.googleusercontent.com`、`oauth-redirect-sandbox.googleusercontent.com`、`oauth-redirect-test.googleusercontent.com` のいずれか、パスは `/r/<ID>` または `/a/<ID>` に限ります。HTTPS、ポート指定なし、ID は英数字・ハイフン・下線から始まる1〜256文字の単一要素（以降はピリオドとチルダも可）です。設定は重複のない1〜12件で、ワイルドカード、ユーザー情報、クエリ、フラグメントは使えません。
 2. `services` には OAuth が有効でスコープが互いに異なるサービス ID を列挙します。このプロファイルで登録するクライアントに共通の上限です。別の範囲を割り当てたいクライアントは手動登録します。
-3. 有効化したときだけ、認可サーバーの検出結果に `registration_endpoint` が加わります。公開 origin とポートを維持した `/register` です。動的登録にもサービス別の MCP URL と保護対象メタデータを使います。
+3. いずれかの動的登録プロファイルを有効にしたときだけ、認可サーバーの検出結果に `registration_endpoint` が加わります。公開 origin とポートを維持した `/register` です。動的登録にもサービス別の MCP URL と保護対象メタデータを使います。
 
 ### 戻り先を事前に確定できない場合
 

@@ -2,7 +2,7 @@ import { createHmac, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import Provider, { errors as oauthErrors } from 'oidc-provider';
 import { sqliteAdapter } from './store.mjs';
-import { geminiPolicy, geminiRegistry } from './gemini-registration.mjs';
+import { registrationPolicies, dynamicRegistry } from './registration.mjs';
 import { idRE } from './services.mjs';
 import { checkRate, fail, perMinute, readBody, same } from './http.mjs';
 
@@ -41,7 +41,7 @@ function readClients(entries, resources, local) {
   return { clients, scoped: (id, r) => !!r && grants.get(id)?.has(r.id) };
 }
 
-function approvalPage(res, client, resource, login, nonce, callback, dynamic) {
+function approvalPage(res, client, resource, login, nonce, callback, platform) {
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Referrer-Policy': 'strict-origin',
@@ -55,7 +55,7 @@ function approvalPage(res, client, resource, login, nonce, callback, dynamic) {
     : '<button name="decision" value="allow">許可</button> <button name="decision" value="deny">拒否</button>';
   res.end('<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<title>MCP アクセス許可</title><h1>' + (login ? '管理者ログイン' : 'アクセスの確認') + '</h1>' +
-    (dynamic ? '<p>自動登録（Gemini 用）。申告名は未確認です。Google からの依頼であることは保証されません。自分で開始した接続か、戻り先と対象を確認してください。</p>'
+    (platform ? '<p>自動登録（' + escapeHTML(platform) + ' 用）。申告名は未確認です。登録だけでは接続元を確認できません。自分で開始した接続か、戻り先と対象を確認してください。</p>'
       : '<p>手動登録</p>') +
     '<p><bdi>' + escapeHTML(client.client_name) + '</bdi> → ' + escapeHTML(resource.label) + '</p>' +
     '<p>クライアント ID: <code>' + escapeHTML(client.client_id) + '</code></p>' +
@@ -91,12 +91,12 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     throw new Error('Missing or invalid local administrator credentials');
   }
   const { clients, scoped: manual } = readClients(config.oauthClients ?? [], resources, local);
-  const registry = geminiRegistry(db, geminiPolicy(config.geminiRegistration, resources));
+  const registry = dynamicRegistry(db, registrationPolicies(config, resources));
   function scoped(id, resource, approved = false) {
     if (manual(id, resource)) return true;
     const dynamic = registry?.find(id);
     return !!(resource && dynamic && (!approved || dynamic.approved) && dynamic.scopes.includes(resource.scope) &&
-      config.geminiRegistration.services.includes(resource.id));
+      dynamic.services.includes(resource.id));
   }
   const urls = new Map([...resources.values()].filter(r => r.oauth).map(r => [r.uri, r]));
   const chooseResource = (ctx, client) => {
@@ -146,7 +146,7 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     },
     scopes: ['openid', 'offline_access'],
     pkce: { required: () => true },
-    ttl: { AccessToken: 600, RefreshToken: 86_400, Interaction: 300, Session: 3600, Grant: 30 * 86_400 },
+    ttl: { AccessToken: 600, IdToken: 3600, RefreshToken: 86_400, Interaction: 300, Session: 3600, Grant: 30 * 86_400 },
     issueRefreshToken: async (_ctx, client) => client.grantTypeAllowed('refresh_token'),
     rotateRefreshToken: true,
     clientBasedCORS: () => false,
@@ -183,7 +183,7 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     const nonce = createHmac('sha256', config.cookieKey).update(details.uid + ':' + prompt).digest('hex');
     if (req.method === 'GET') {
       if (prompt !== 'login' && prompt !== 'consent') fail(400, 'Unsupported authorization step');
-      return approvalPage(res, client, r, prompt === 'login', nonce, callback, !!dynamic);
+      return approvalPage(res, client, r, prompt === 'login', nonce, callback, dynamic?.platform);
     }
     if (req.method !== 'POST') fail(405, 'Method not allowed');
     if (req.headers.origin !== origin.origin ||

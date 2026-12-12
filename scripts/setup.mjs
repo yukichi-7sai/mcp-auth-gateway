@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { buildGateway } from '../src/gateway.mjs';
-import { geminiPolicy } from '../src/gemini-registration.mjs';
+import { registrationPolicies } from '../src/registration.mjs';
 import { readServices } from '../src/services.mjs';
 import { outsideProject } from '../src/private-path.mjs';
 import localTemplate from '../examples/speech.json' with { type: 'json' };
@@ -40,18 +40,17 @@ export function localConfig() {
 }
 
 export function productionConfig(origin, template) {
-  const { port = 18873, services, oauthClients = [], geminiRegistration } = template;
+  const { port = 18873, services, oauthClients = [], geminiRegistration, chatgptRegistration } = template;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid local listen port');
-  if (geminiRegistration !== undefined) {
-    geminiPolicy(geminiRegistration, readServices({ port, services }, new URL(origin), false));
-  }
-  if (!Array.isArray(oauthClients) || (!oauthClients.length && !geminiRegistration) ||
+  const profiles = geminiRegistration === undefined && chatgptRegistration === undefined
+    ? [] : registrationPolicies(template, readServices({ port, services }, new URL(origin), false));
+  if (!Array.isArray(oauthClients) || (!oauthClients.length && !profiles.length) ||
       oauthClients.some(c => Object.hasOwn(c, 'secret'))) {
-    throw new Error('Supply clients without secrets or a geminiRegistration profile');
+    throw new Error('Supply clients without secrets or a dynamic registration profile');
   }
   for (const [id, service] of Object.entries(services ?? {})) {
     if (service.apiKeyHashes !== undefined || service.auth?.includes('apiKey') ||
-        (!oauthClients.some(client => client.services?.includes(id)) && !geminiRegistration?.services?.includes(id))) {
+        (!oauthClients.some(client => client.services?.includes(id)) && !profiles.some(profile => profile.services.includes(id)))) {
       throw new Error('Production setup expects OAuth-only services, each assigned to a client');
     }
   }
@@ -60,6 +59,7 @@ export function productionConfig(origin, template) {
   bootstrap.oauthClientSecrets = Object.fromEntries(clients.map(c => [c.id, c.secret]));
   Object.assign(config, { environment: 'production', origin, port, services, oauthClients: clients });
   if (geminiRegistration !== undefined) config.geminiRegistration = geminiRegistration;
+  if (chatgptRegistration !== undefined) config.chatgptRegistration = chatgptRegistration;
   return { config, bootstrap };
 }
 

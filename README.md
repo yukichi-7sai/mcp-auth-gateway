@@ -34,7 +34,7 @@ npm test
 
 1. 設定の `services` に任意のサービス ID を追加し、`upstream` にローカルの接続先を指定します。
 2. `tools` に公開するツールと入力条件を列挙します。外部から変更させない値は `fixedArguments` に置きます。全ツールを許可する場合は `tools` の代わりに `toolMode: "all"` を指定します。
-3. OAuth では、手動登録なら `oauthClients[].services`、Gemini 用の動的登録なら `geminiRegistration.services` に必要なサービス ID だけを追加します。
+3. OAuth では、手動登録なら `oauthClients[].services`、動的登録なら `geminiRegistration.services` または `chatgptRegistration.services` に必要なサービス ID だけを追加します。
 4. 再起動後、権限を与えたクライアントからツール一覧と実際の応答を確認します。
 
 ### 上流の全ツールとスキルを使う
@@ -83,12 +83,24 @@ MCP_GATEWAY_CONFIG="$HOME/.config/mcp-auth-gateway-production/config.json" npm s
 
 初期化と起動はリバースプロキシや Tailscale の設定を変更しません。公開前に [OAuth と Funnel の確認手順](docs/design.md#公開前の確認) と [セキュリティ上の注意](SECURITY.md) を確認してください。
 
+## ChatGPT のクライアント登録
+
+[OpenAI の認証ガイド](https://developers.openai.com/plugins/build/auth#redirect-url)に記載された固定の戻り先 `https://chatgpt.com/connector_platform_oauth_redirect` に限って動的登録を許可できます。既定では無効です。[読み上げ設定例](examples/speech.json)の `speech` だけを割り当てる場合は、設定のトップレベルに次を追加します。
+
+```json
+{
+  "chatgptRegistration": { "services": ["speech"] }
+}
+```
+
+手動登録と Gemini の設定は残したまま併用できます。再起動後、ChatGPT 側で `https://gateway.example.org/mcp/speech` のように対象 URL を指定し、OAuth の動的登録（DCR）を選びます。登録だけではツールは使えません。自分が開始した接続かを確かめたうえで、対象サービスごとに管理者として許可します。接続ごとの ID を含む別形式の戻り先や CIMD は対象外です。[認証の条件](docs/design.md#chatgpt-用の動的登録)
+
 ## Gemini のクライアント登録
 
 [Gemini Apps Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode/usage) には手動登録と動的登録があります。
 
 - **手動登録（既定）**：[カスタムアプリ設定](https://support.google.com/gemini/answer/17209137?hl=en)の詳細設定に事前発行した ID とシークレットを入力します。
-- **動的登録（任意）**：[設定例](examples/gemini-registration.json)の `geminiRegistration` を使うと、登録用の `POST /register` を公開し、認可サーバーのメタデータで案内します。手動登録と併用できます。省略時は登録用 URL はありません。
+- **動的登録（任意）**：[設定例](examples/gemini-registration.json)の `geminiRegistration` を使うと、登録用の `POST /register` を公開し、認可サーバーのメタデータで案内します。手動登録と併用できます。どの動的登録プロファイルも指定しない場合は登録用 URL はありません。
 
 動的登録では接続を許すサービスを指定し、戻り先の設定を次のどちらかにします。
 

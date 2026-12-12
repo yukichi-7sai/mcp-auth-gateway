@@ -271,3 +271,37 @@ test('Gemini registration requires a complete, distinct OAuth profile and explic
     'https://oauth-redirect' + suffix + '.googleusercontent.com/' + prefix + '/example-client'));
   assert.deepEqual(change({ redirectUris }).config.geminiRegistration.redirectUris, redirectUris);
 });
+
+test('ChatGPT DCR production setup is opt-in and exposes discovery only for authorized services', async t => {
+  const origin = 'https://gateway.example.org';
+  const chatgptRegistration = { services: ['speech'] };
+  const setup = profile => productionConfig(origin, { services: speech.services, chatgptRegistration: profile });
+  for (const profile of [null, true, {}, { services: [] }, { services: ['library'] },
+    { services: ['speech', 'speech'] }, { ...chatgptRegistration, redirectUris: ['https://example.org/'] }]) {
+    assert.throws(() => setup(profile), /chatgptRegistration/);
+  }
+  const { config, bootstrap } = setup(chatgptRegistration);
+  assert.deepEqual(config.chatgptRegistration, chatgptRegistration);
+  assert.deepEqual(bootstrap.oauthClientSecrets, {});
+  assert.equal(config.geminiRegistration, undefined);
+  const call = await fixture(t, config);
+  for (const name of ['oauth-authorization-server', 'openid-configuration']) {
+    const meta = (await call('/.well-known/' + name)).json();
+    assert.equal(meta.issuer, origin);
+    assert.equal(meta.registration_endpoint, origin + '/register');
+    assert.equal(meta.authorization_response_iss_parameter_supported, true);
+    assert.notEqual(meta.client_id_metadata_document_supported, true);
+    assert.deepEqual(meta.scopes_supported.sort(), ['offline_access', 'openid', 'speech:send']);
+  }
+  assert.equal((await call('/register', { method: 'POST', body: { redirect_uris: gemini.geminiRegistration.redirectUris } })).status, 400);
+  const result = await call('/register', { method: 'POST', body: {
+    redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'], token_endpoint_auth_method: 'client_secret_post'
+  } });
+  assert.equal(result.status, 201);
+  assert.equal((await call('/mcp/speech', { method: 'POST', key: result.json().client_secret })).status, 401);
+  const both = productionConfig(origin, {
+    ...gemini, services: { ...gemini.services, ...speech.services }, chatgptRegistration
+  });
+  assert.deepEqual(both.config.geminiRegistration, gemini.geminiRegistration);
+  assert.deepEqual(both.config.chatgptRegistration, chatgptRegistration);
+});
