@@ -11,6 +11,7 @@ import { localConfig, productionConfig, saveConfig } from '../scripts/setup.mjs'
 import sample from '../examples/gateway.json' with { type: 'json' };
 import catalogs from '../examples/all-tools.json' with { type: 'json' };
 import speech from '../examples/speech.json' with { type: 'json' };
+import gemini from '../examples/gemini-registration.json' with { type: 'json' };
 
 const local = localConfig();
 const production = productionConfig('https://gateway.example.org:10000', sample);
@@ -25,7 +26,7 @@ async function fixture(t, config) {
     db.close();
   });
   // Simulate TLS termination. All requests stay on the ephemeral loopback listener.
-  return (path, { key, method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
+  return (path, { key, method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
     const req = request({
       hostname: '127.0.0.1', port: server.address().port, path, method,
       headers: {
@@ -43,7 +44,7 @@ async function fixture(t, config) {
       }));
     });
     req.on('error', reject);
-    req.end(method === 'POST' ? JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) : undefined);
+    req.end(method === 'POST' ? JSON.stringify(body ?? { jsonrpc: '2.0', id: 1, method: 'tools/list' }) : undefined);
   });
 }
 
@@ -210,4 +211,52 @@ test('production setup generates private credentials with no test key and never 
   }
   assert.throws(() => saveConfig(local, directory), { code: 'EEXIST' });
   assert.equal(read('config.json').environment, 'production');
+});
+
+test('Gemini-only production template retains exact HTTPS metadata and isolates registration', async t => {
+  const origin = 'https://gateway.example.org:8443';
+  const { config, bootstrap } = productionConfig(origin, gemini);
+  assert.deepEqual(config.oauthClients, []);
+  assert.deepEqual(bootstrap.oauthClientSecrets, {});
+  const call = await fixture(t, config);
+  for (const name of ['oauth-authorization-server', 'openid-configuration']) {
+    const response = await call('/.well-known/' + name);
+    assert.equal(response.json().registration_endpoint, origin + '/register');
+    assert.equal(response.json().authorization_endpoint, origin + '/auth');
+    assert.equal(response.json().token_endpoint, origin + '/token');
+  }
+  const body = { redirect_uris: gemini.geminiRegistration.redirectUris };
+  const registration = await call('/register', { method: 'POST', body });
+  assert.equal(registration.status, 201);
+  assert.equal(registration.json().scope, 'library:read');
+  assert.equal((await call('/mcp/library', { method: 'POST' })).status, 401);
+  assert.equal((await call('/mcp/library-key', { method: 'POST' })).status, 404);
+});
+
+test('Gemini registration requires a complete, distinct OAuth profile and explicit callback IDs', () => {
+  const origin = 'https://gateway.example.org';
+  const change = fields => productionConfig(origin, { ...gemini, geminiRegistration: { ...gemini.geminiRegistration, ...fields } });
+  const callback = gemini.geminiRegistration.redirectUris[0];
+  for (const redirectUris of [
+    [], [callback, callback], ['https://client.example.org/callback'],
+    ['http://oauth-redirect.googleusercontent.com/r/example-client'],
+    ['https://oauth-redirect.googleusercontent.com/r/*'], ['https://oauth-redirect.googleusercontent.com/r/'],
+    ['https://oauth-redirect.googleusercontent.com/w/example-client'],
+    [callback + '#section'], [callback + '?callback=example']
+  ]) assert.throws(() => change({ redirectUris }), /exact Google HTTPS callbacks/);
+  for (const services of [[], ['library', 'library'], ['example'], 'library']) {
+    assert.throws(() => change({ services }), /distinct OAuth services/);
+  }
+  assert.throws(() => change({ enabled: true }), /Invalid geminiRegistration/);
+  assert.throws(() => productionConfig(origin, {
+    services: { library: { ...gemini.services.library, auth: ['apiKey'], apiKeyHashes: { example: 'a'.repeat(64) } } },
+    geminiRegistration: gemini.geminiRegistration
+  }), /OAuth services/);
+  assert.throws(() => productionConfig(origin, {
+    services: { ...gemini.services, other: gemini.services.library },
+    geminiRegistration: { ...gemini.geminiRegistration, services: ['library', 'other'] }
+  }), /distinct service scopes/);
+  const redirectUris = ['', '-sandbox', '-test'].flatMap(suffix => ['a', 'r'].map(prefix =>
+    'https://oauth-redirect' + suffix + '.googleusercontent.com/' + prefix + '/example-client'));
+  assert.deepEqual(change({ redirectUris }).config.geminiRegistration.redirectUris, redirectUris);
 });

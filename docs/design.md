@@ -27,9 +27,10 @@
 | --- | --- |
 | `port` | ローカルの待受ポート。1024〜65535。既定は 18873。公開ポートとは独立 |
 | `services` | サービス ID をキーとするオブジェクト。小文字の英字で始まり、英小文字、数字、ハイフンを使用可能。48文字以内。末尾の `-key` は予約済み |
-| `oauthClients` | クライアントごとの `id`、任意の表示名 `name`、完全な許可 URL の配列 `redirectUris`、許可するサービス ID の配列 `services` |
+| `oauthClients` | 手動登録するクライアントごとの `id`、任意の表示名 `name`、完全な許可 URL の配列 `redirectUris`、許可するサービス ID の配列 `services` |
+| `geminiRegistration` | 任意。動的登録を許す正確なコールバック `redirectUris` と対象 `services`。省略時は無効 |
 
-生成後の設定には `environment`、`origin`、`passwordHash`、`cookieKey`、`jwks`、各クライアントの `secret` も含まれます。ローカル用は `http://127.0.0.1:<port>`、本番用は正規化された HTTPS origin を使用します。末尾スラッシュやサブパスは付けません。手動でクライアントを追加する場合、`secret` には安全な乱数を base64url 形式で32〜128文字にした値を用います。
+生成後の設定には `environment`、`origin`、`passwordHash`、`cookieKey`、`jwks`、手動登録した各クライアントの `secret` も含まれます。ローカル用は `http://127.0.0.1:<port>`、本番用は正規化された HTTPS origin を使用します。末尾スラッシュやサブパスは付けません。手動でクライアントを追加する場合、`secret` には安全な乱数を base64url 形式で32〜128文字にした値を用います。
 
 ### サービス
 
@@ -101,6 +102,36 @@
 認証エラー応答の枠は独立しています。`requestsPerMinute` が数値なら同数、省略または `null` なら毎分240件です。サービスごとに集計し、同一サービスの OAuth と固定キーは通常利用枠を共有します。認可開始、トークン発行、管理者操作、メタデータ、未知のパスには各240件／分の独立枠があります。管理者パスワードの照合はさらに8件／分に制限します。送信元 IP に依存せず、再起動でカウンターを初期化します。認証エラーの制限はトークン照合処理そのものを制限しません。
 
 MCP 本文は16 KiB、承認フォームは4 KiB、上流通信は要求ごとに仕様の判定から一覧の取得・実行・読み取りまで合計5秒です。旧仕様の上流がセッション ID を返したときだけ、成功・失敗・タイムアウトを問わず終了用の DELETE を別枠で最大1秒試みます。終了が未対応または時間切れでも、得られたツール結果は変更しません。上限超過時の待ち行列や自動再送はありません。HTTP リクエストの上限超過は 429、ツール呼び出しの混雑は MCP の `isError` で返します。
+
+## Gemini 用の動的登録
+
+[Google の OAuth 2.1 ガイド](https://developers.google.com/connected-apps/mcp/oauth)と[開発者モード](https://developers.google.com/connected-apps/mcp/dev-mode/usage)に合わせ、[RFC 7591](https://www.rfc-editor.org/rfc/rfc7591.html) の登録機能を限定して提供します。汎用のクライアント登録や登録内容の取得・変更・削除 API は公開しません。
+
+### 有効にする条件
+
+[テンプレート](../examples/gemini-registration.json)のように、設定のトップレベルに次の項目を置きます。手動登録と併用でき、動的登録だけなら `oauthClients` は省略できます。本番初期化では全サービスを少なくとも一つの登録方式に割り当てます。
+
+```json
+{
+  "geminiRegistration": {
+    "redirectUris": ["https://oauth-redirect.googleusercontent.com/r/example-client"],
+    "services": ["library"]
+  }
+}
+```
+
+1. 管理者が対象アプリの戻り先を**完全な URL**で確認してから設定します。ホストは `oauth-redirect.googleusercontent.com`、`oauth-redirect-sandbox.googleusercontent.com`、`oauth-redirect-test.googleusercontent.com` のいずれか、パスは `/r/<ID>` または `/a/<ID>` に限ります。HTTPS、ポート指定なし、ID は英数字・ハイフン・下線から始まる1〜256文字の単一要素（以降はピリオドとチルダも可）です。設定は重複のない1〜12件で、ワイルドカード、ユーザー情報、クエリ、フラグメントは使えません。
+2. `services` には OAuth が有効でスコープが互いに異なるサービス ID を列挙します。このプロファイルで登録するクライアントに共通の上限です。別の範囲を割り当てたいクライアントは手動登録します。
+3. 有効化したときだけ、認可サーバーの検出結果に `registration_endpoint` が加わります。公開 origin とポートを維持した `/register` です。動的登録にもサービス別の MCP URL と保護対象メタデータを使います。
+
+### 登録から利用まで
+
+1. クライアントが `POST /register` に 4 KiB 以内の JSON オブジェクトを送ります。必須の `redirect_uris` は設定済み URL だけからなる重複のない配列です。ほかに受け付けるのは任意の `client_name`、`application_type`（`web`）、`response_types`（`["code"]`）、`grant_types`（`authorization_code` 必須、`refresh_token` 任意）、`token_endpoint_auth_method`（既定 `client_secret_basic` または `client_secret_post`）、`scope` だけです。任意のサービス指定や自己発行の資格情報は受け付けません。
+2. `scope` を指定するときは、許可されたサービススコープを1つ以上含めます。`openid` と、更新を要求する場合の `offline_access` も指定できます。省略時は設定済みの対象スコープと、更新を要求した場合の `offline_access` が登録されます。登録内容からサービスの権限を増やすことはできません。
+3. 成功時は HTTP 201 で新しい ID、シークレット、発行・失効時刻と登録情報を返します。同じ申告名や URL を再び送っても、別の ID になり、既存のシークレットの再発行や登録の上書きは行いません。**登録だけでは MCP を使えません。**
+4. 認可要求には対象サービス1つのスコープと `resource`、登録した戻り先、PKCE S256 を使います。承認画面では手動登録と自動登録を区別し、申告名、ID、戻り先、対象と権限を表示します。管理者がログインして許可したサービスのみ、コード交換後の専用トークンで利用できます。拒否した場合、認可コードは発行されません。
+
+実際の Gemini が送る JSON、認証方式、初回の戻り先確認手順は未検証です。Google が案内する URL パターンだけで個別の戻り先を確定することはできません。また、Google の Persistent Linking は同一更新トークンの継続利用を求めますが、ゲートウェイは既存の更新時ローテーションを維持します。長期接続の互換性は確認していません。
 
 ## OAuth の確認
 

@@ -1,0 +1,136 @@
+import { randomBytes } from 'node:crypto';
+import { checkRate, fail, perMinute, readBody, send, sha } from './http.mjs';
+
+// Only single, literal callback identifiers on the documented Google hosts.
+// The operator must also list each complete URI. Never fetch client metadata.
+const callback = /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ar]\/[A-Za-z0-9_-][A-Za-z0-9._~-]{0,255}$/;
+const fields = new Set([
+  'client_name', 'redirect_uris', 'application_type', 'token_endpoint_auth_method',
+  'grant_types', 'response_types', 'scope'
+]);
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+const unique = values => Array.isArray(values) && values.length > 0 && new Set(values).size === values.length;
+const now = () => Math.floor(Date.now() / 1000);
+const pendingLifetime = 15 * 60;
+const lifetime = 30 * 86400;
+
+export function geminiPolicy(profile, resources) {
+  if (profile === undefined) return undefined;
+  if (!record(profile) || Object.keys(profile).some(key => !['redirectUris', 'services'].includes(key))) {
+    throw new Error('Invalid geminiRegistration profile');
+  }
+  const { redirectUris, services } = profile;
+  if (!unique(redirectUris) || redirectUris.length > 12 ||
+      redirectUris.some(uri => typeof uri !== 'string' || !callback.test(uri) || new URL(uri).href !== uri)) {
+    throw new Error('Specify unique, exact Google HTTPS callbacks in geminiRegistration.redirectUris');
+  }
+  if (!unique(services) || services.some(id => !resources.get(id)?.oauth)) {
+    throw new Error('Specify distinct OAuth services in geminiRegistration.services');
+  }
+  const targets = services.map(id => resources.get(id));
+  const scopes = targets.map(r => r.scope);
+  if (!unique(scopes)) throw new Error('Use distinct service scopes for geminiRegistration');
+  // Do not silently carry grants into a changed service policy or issuer.
+  const fingerprint = sha(JSON.stringify([redirectUris, targets.map(r => [
+    r.uri, r.scope, r.entry.upstream, r.entry.toolMode, r.entry.tools, r.entry.skills
+  ])])).toString('hex');
+  return { redirectUris, scopes, fingerprint };
+}
+
+function registrationMetadata(body, policy) {
+  if (!record(body) || Object.keys(body).some(key => !fields.has(key))) return undefined;
+  const {
+    client_name = 'OAuth client', application_type = 'web', redirect_uris,
+    token_endpoint_auth_method = 'client_secret_basic', grant_types = ['authorization_code'],
+    response_types = ['code'], scope
+  } = body;
+  if (!unique(redirect_uris) || redirect_uris.some(uri => !policy.redirectUris.includes(uri))) {
+    return { error: 'invalid_redirect_uri' };
+  }
+  if (typeof client_name !== 'string' || !client_name.trim() || client_name.length > 100 ||
+      /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(client_name) || application_type !== 'web' ||
+      !['client_secret_basic', 'client_secret_post'].includes(token_endpoint_auth_method) ||
+      !unique(response_types) || response_types.length !== 1 || response_types[0] !== 'code' ||
+      !unique(grant_types) || !grant_types.includes('authorization_code') ||
+      grant_types.some(g => !['authorization_code', 'refresh_token'].includes(g))) return undefined;
+  const supported = [...policy.scopes];
+  if (grant_types.includes('refresh_token')) supported.push('offline_access');
+  const scopes = scope === undefined ? supported : typeof scope === 'string' && scope.split(' ');
+  if (!unique(scopes) || !scopes.some(s => policy.scopes.includes(s)) ||
+      scopes.some(s => s !== 'openid' && !supported.includes(s))) return undefined;
+  const issued = now();
+  return {
+    scopes,
+    // The underscore is outside the static ID grammar: an operator-defined
+    // client can never replace or inherit a dynamic client's credentials.
+    metadata: {
+      client_id: 'dcr_' + randomBytes(24).toString('base64url'),
+      client_secret: randomBytes(32).toString('base64url'),
+      client_id_issued_at: issued, client_secret_expires_at: issued + lifetime,
+      client_name, application_type, redirect_uris, grant_types, response_types, token_endpoint_auth_method
+    }
+  };
+}
+
+export function geminiRegistry(db, policy) {
+  if (!policy) {
+    if (db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gemini_clients'").get()) {
+      db.exec('DELETE FROM gemini_clients');
+    }
+    return undefined;
+  }
+  if (!db) throw new Error('geminiRegistration requires a SQLite state store');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gemini_clients (
+      id TEXT PRIMARY KEY, metadata TEXT NOT NULL, scopes TEXT NOT NULL,
+      policy TEXT NOT NULL, expires INTEGER NOT NULL, approved INTEGER NOT NULL
+    ) STRICT;
+  `);
+  const prune = db.prepare('DELETE FROM gemini_clients WHERE expires<=? OR policy<>?');
+  const read = db.prepare('SELECT * FROM gemini_clients WHERE id=? AND expires>? AND policy=?');
+  const insert = db.prepare(`
+    INSERT INTO gemini_clients (id, metadata, scopes, policy, expires, approved)
+      SELECT ?,?,?,?,?,0 WHERE (SELECT count(*) FROM gemini_clients)<32
+        AND (SELECT count(*) FROM gemini_clients WHERE approved=0)<8
+  `);
+  const activate = db.prepare(`
+    UPDATE gemini_clients SET approved=1, expires=json_extract(metadata,'$.client_secret_expires_at')
+      WHERE id=? AND policy=? AND expires>?
+  `);
+  const fingerprint = policy.fingerprint;
+  prune.run(now(), fingerprint);
+  const attempts = perMinute(10);
+
+  function find(id) {
+    if (typeof id !== 'string' || !id.startsWith('dcr_')) return undefined;
+    const row = read.get(id, now(), fingerprint);
+    return row && { metadata: JSON.parse(row.metadata), scopes: JSON.parse(row.scopes), approved: !!row.approved };
+  }
+
+  async function register(req, res, provider) {
+    checkRate(attempts);
+    res.setHeader('Pragma', 'no-cache');
+    if (req.method !== 'POST') fail(405, 'Registration requires POST');
+    if (req.url !== '/register' || req.headers.authorization !== undefined) fail(400, 'invalid_client_metadata');
+    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      fail(415, 'Expected application/json');
+    }
+    const raw = await readBody(req, 4096);
+    let body;
+    try { body = JSON.parse(raw); } catch { fail(400, 'invalid_client_metadata'); }
+    const registration = registrationMetadata(body, policy);
+    if (!registration?.metadata) fail(400, registration?.error ?? 'invalid_client_metadata');
+    const { metadata, scopes } = registration;
+    // Resource scopes are checked by the gateway, not added as OIDC claims.
+    try { new provider.Client(metadata); } catch { fail(400, 'invalid_client_metadata'); }
+    prune.run(now(), fingerprint);
+    const result = insert.run(metadata.client_id, JSON.stringify(metadata), JSON.stringify(scopes),
+      fingerprint, metadata.client_id_issued_at + pendingLifetime);
+    if (!result.changes) fail(429, 'Registration capacity reached');
+    return send(res, 201, { ...metadata, scope: scopes.join(' ') });
+  }
+  return {
+    register, find,
+    approve: id => activate.run(id, fingerprint, now()).changes === 1
+  };
+}

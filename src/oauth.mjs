@@ -2,6 +2,7 @@ import { createHmac, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import Provider, { errors as oauthErrors } from 'oidc-provider';
 import { sqliteAdapter } from './store.mjs';
+import { geminiPolicy, geminiRegistry } from './gemini-registration.mjs';
 import { idRE } from './services.mjs';
 import { checkRate, fail, perMinute, readBody, same } from './http.mjs';
 
@@ -40,7 +41,7 @@ function readClients(entries, resources, local) {
   return { clients, scoped: (id, r) => !!r && grants.get(id)?.has(r.id) };
 }
 
-function approvalPage(res, client, resource, login, nonce, callback) {
+function approvalPage(res, client, resource, login, nonce, callback, dynamic) {
   // Browsers also apply form-action to redirects following form submissions.
   // Only use the authority of the exact, pre-registered callback for this interaction.
   const action = "form-action 'self' " + new URL(callback).origin;
@@ -57,7 +58,12 @@ function approvalPage(res, client, resource, login, nonce, callback) {
     : '<button name="decision" value="allow">許可</button> <button name="decision" value="deny">拒否</button>';
   res.end('<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<title>MCP アクセス許可</title><h1>' + (login ? '管理者ログイン' : 'アクセスの確認') + '</h1>' +
-    '<p>' + escapeHTML(client.client_name) + ' → ' + escapeHTML(resource.label) + '</p>' +
+    (dynamic ? '<p>自動登録（Gemini 用）。申告名は未確認です。Google からの依頼であることは保証されません。自分で開始した接続か、戻り先と対象を確認してください。</p>'
+      : '<p>手動登録</p>') +
+    '<p><bdi>' + escapeHTML(client.client_name) + '</bdi> → ' + escapeHTML(resource.label) + '</p>' +
+    '<p>クライアント ID: <code>' + escapeHTML(client.client_id) + '</code></p>' +
+    '<p>戻り先: <code>' + escapeHTML(callback) + '</code></p>' +
+    '<p>対象: <code>' + escapeHTML(resource.uri) + '</code></p>' +
     '<p>' + escapeHTML(resource.scope) + '</p>' +
     (login ? '' : '<ul>' + permissions.map(name => '<li>' + escapeHTML(name) + '</li>').join('') + '</ul>') +
     '<form method="post"><input type="hidden" name="nonce" value="' + nonce + '">' + controls + '</form></html>');
@@ -68,7 +74,14 @@ export function buildOAuth(config, { db, resources, origin, local }) {
       !/^[a-f0-9]{32}:[a-f0-9]{128}$/i.test(config.passwordHash ?? '')) {
     throw new Error('Missing or invalid local administrator credentials');
   }
-  const { clients, scoped } = readClients(config.oauthClients ?? [], resources, local);
+  const { clients, scoped: manual } = readClients(config.oauthClients ?? [], resources, local);
+  const registry = geminiRegistry(db, geminiPolicy(config.geminiRegistration, resources));
+  function scoped(id, resource, approved = false) {
+    if (manual(id, resource)) return true;
+    const dynamic = registry?.find(id);
+    return !!(resource && dynamic && (!approved || dynamic.approved) && dynamic.scopes.includes(resource.scope) &&
+      config.geminiRegistration.services.includes(resource.id));
+  }
   const urls = new Map([...resources.values()].filter(r => r.oauth).map(r => [r.uri, r]));
   const chooseResource = (ctx, client) => {
     const allowed = [...urls.values()].filter(r => scoped(client.clientId, r));
@@ -77,7 +90,7 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     return (matching.length === 1 ? matching[0] : allowed.length === 1 ? allowed[0] : undefined)?.uri;
   };
   const provider = new Provider(origin.origin, {
-    ...(db ? { adapter: sqliteAdapter(db) } : {}),
+    ...(db ? { adapter: sqliteAdapter(db, registry) } : {}),
     clients, ...(config.jwks ? { jwks: config.jwks } : {}), cookies: { keys: [config.cookieKey] },
     interactions: { url: (_ctx, interaction) => '/approve/' + interaction.uid },
     responseTypes: ['code'],
@@ -94,9 +107,23 @@ export function buildOAuth(config, { db, resources, origin, local }) {
       registration: { enabled: false },
       resourceIndicators: {
         enabled: true, defaultResource: chooseResource, useGrantedResource: () => true,
-        getResourceServerInfo(_ctx, target, client) {
+        getResourceServerInfo(ctx, target, client) {
           const r = urls.get(target);
           if (!scoped(client.clientId, r)) throw new oauthErrors.InvalidTarget();
+          const dynamic = registry?.find(client.clientId);
+          if (dynamic) {
+            const { resource, scope } = ctx.oidc.params;
+            if (Array.isArray(resource)) throw new oauthErrors.InvalidTarget();
+            // An OAuth authorization always covers one service. A scope in
+            // registration metadata only narrows the permitted choices.
+            if (scope !== undefined) {
+              const requested = scope.split(' ');
+              if (!requested.includes(r.scope) || requested.some(s => !dynamic.scopes.includes(s) ||
+                  ![r.scope, 'openid', 'offline_access'].includes(s))) {
+                throw new oauthErrors.InvalidScope('Choose one registered service scope');
+              }
+            }
+          }
           return { scope: r.scope, audience: r.uri, accessTokenTTL: 600, accessTokenFormat: 'opaque' };
         }
       }
@@ -116,6 +143,7 @@ export function buildOAuth(config, { db, resources, origin, local }) {
   provider.use(async (ctx, next) => {
     await next();
     if (discoveries.has(ctx.path) && ctx.status === 200 && ctx.body?.issuer === origin.origin) {
+      if (registry) ctx.body.registration_endpoint = origin.origin + '/register';
       // Resource scopes belong to their own audiences, not to the OpenID grant.
       ctx.body.scopes_supported = [...new Set([...ctx.body.scopes_supported, ...[...urls.values()].map(r => r.scope)])];
     }
@@ -125,17 +153,21 @@ export function buildOAuth(config, { db, resources, origin, local }) {
   async function approval(req, res, path) {
     const details = await provider.interactionDetails(req, res);
     if (path !== '/approve/' + details.uid) fail(404, 'Not found');
-    const client = clients.find(c => c.client_id === details.params.client_id);
+    const dynamic = registry?.find(details.params.client_id);
+    const client = dynamic?.metadata ?? clients.find(c => c.client_id === details.params.client_id);
     const callback = details.params.redirect_uri;
     if (!client || !client.redirect_uris.includes(callback)) fail(403, 'Client or callback not allowed');
     const target = details.params.resource || chooseResource({ oidc: { params: details.params } }, { clientId: client.client_id });
     const r = urls.get(target);
     if (!scoped(client.client_id, r)) fail(403, 'Service not allowed');
+    if (dynamic && !String(details.params.scope ?? '').split(' ').includes(r.scope)) {
+      fail(403, 'Service scope required');
+    }
     const prompt = details.prompt.name;
     const nonce = createHmac('sha256', config.cookieKey).update(details.uid + ':' + prompt).digest('hex');
     if (req.method === 'GET') {
       if (prompt !== 'login' && prompt !== 'consent') fail(400, 'Unsupported authorization step');
-      return approvalPage(res, client, r, prompt === 'login', nonce, callback);
+      return approvalPage(res, client, r, prompt === 'login', nonce, callback, !!dynamic);
     }
     if (req.method !== 'POST') fail(405, 'Method not allowed');
     if (req.headers.origin !== origin.origin ||
@@ -162,15 +194,17 @@ export function buildOAuth(config, { db, resources, origin, local }) {
     if (!grant) fail(403, 'Invalid authorization grant');
     const { missingOIDCScope = [] } = details.prompt.details;
     if (missingOIDCScope.length) grant.addOIDCScope(missingOIDCScope.filter(s => ['openid', 'offline_access'].includes(s)).join(' '));
+    if (dynamic && !registry.approve(client.client_id)) fail(403, 'Registration expired');
     grant.addResourceScope(r.uri, r.scope);
     return provider.interactionFinished(req, res, { consent: { grantId: await grant.save() } });
   }
 
   async function authorize(raw, r) {
     const token = await provider.AccessToken.find(raw);
-    if (!token || token.accountId !== owner || token.aud !== r.uri || !scoped(token.clientId, r)) return 401;
+    if (!token || token.accountId !== owner || token.aud !== r.uri || !scoped(token.clientId, r, true)) return 401;
     return String(token.scope ?? '').split(' ').includes(r.scope) ? 200 : 403;
   }
 
-  return { callback: provider.callback(), approval, authorize, discoveries };
+  const register = registry && ((req, res) => registry.register(req, res, provider));
+  return { callback: provider.callback(), approval, authorize, discoveries, register };
 }

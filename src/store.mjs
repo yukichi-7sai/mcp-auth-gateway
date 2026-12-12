@@ -1,4 +1,4 @@
-export function sqliteAdapter(db) {
+export function sqliteAdapter(db, registry) {
   db.exec(`
     PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS oauth_state (
@@ -28,7 +28,10 @@ export function sqliteAdapter(db) {
       if(t-lastPrune>600){prune.run(t);lastPrune=t;}
       set.run(this.model,id,JSON.stringify(p),typeof ttl==='number'?t+ttl:null,p.grantId??null,p.uid??null,p.userCode??null);
     }
-    async find(id){return unpack(get.get(this.model,id,now()));}
+    async find(id){
+      if(this.model==='Client')return registry?.find(id)?.metadata;
+      return unpack(get.get(this.model,id,now()));
+    }
     async findByUid(v){return unpack(uid.get(this.model,v,now()));}
     async findByUserCode(v){return unpack(code.get(this.model,v,now()));}
     async destroy(id){remove.run(this.model,id);}

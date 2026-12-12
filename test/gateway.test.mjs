@@ -17,7 +17,7 @@ import owner from '../examples/speech-owner.json' with { type: 'json' };
 
 const { jwks } = localConfig().config;
 
-async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides}={}){
+async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,geminiRegistration}={}){
   const reserve=createServer();
   reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
   const port=reserve.address().port;
@@ -27,7 +27,7 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides}={})
   const password=randomBytes(20).toString('base64url'), salt=randomBytes(16);
   const seen=[];
   const config={
-    origin,jwks,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
+    origin,jwks,geminiRegistration,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
     services:{
       library: { ...sample.services.library, upstream: libraryUpstream ?? sample.services.library.upstream },
       speech: speech ?? {
@@ -41,11 +41,26 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides}={})
     oauthClients:[{id:'dev-client',secret,redirectUris:['http://127.0.0.1:40899/callback'],services:['speech', 'library']}]
   };
   const db=new DatabaseSync(':memory:');
-  const server=buildGateway(config,{db,forward:(upstream||libraryUpstream||overrides)?undefined:forward??(async (_entry,name,args)=>{seen.push({name,args});return {content:[{type:'text',text:'test result'}]};})});
-  server.listen(port,'127.0.0.1');await once(server,'listening');
-  t.after(async()=>{await new Promise(r=>server.close(r));db.close();});
+  const relay = (upstream || libraryUpstream || overrides) ? undefined : forward ?? (async (_entry, name, args) => {
+    seen.push({ name, args });
+    return { content: [{ type: 'text', text: 'test result' }] };
+  });
+  let server;
+  async function restart(settings = {}) {
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
+    server = buildGateway({ ...config, ...settings }, { db, forward: relay });
+    // Restart tests reuse the port; never reuse sockets from a closed listener.
+    if (geminiRegistration) server.maxRequestsPerSocket = 1;
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+  }
+  await restart();
+  t.after(async () => {
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
+    db.close();
+  });
   const mcp=(path,token,method,params)=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
-  return {origin,key,secret,password,mcp,seen};
+  return {origin,key,secret,password,mcp,seen,db,restart};
 }
 
 test('fixed key is service-specific and only allowed tools and args are forwarded',async t=>{
@@ -75,13 +90,14 @@ test('fixed key is service-specific and only allowed tools and args are forwarde
 const redirect_uri = 'http://127.0.0.1:40899/callback';
 const tokenForm = values => ({ method: 'POST', body: new URLSearchParams(values), redirect: 'manual' });
 
-async function authorization(f, service = 'speech', scope = 'speech:send offline_access') {
+async function authorization(f, service = 'speech', scope = 'speech:send offline_access', registered) {
+  const callbackUri = registered?.redirect_uris[0] ?? redirect_uri;
   const { origin, password } = f;
   const resource = origin + '/mcp/' + service;
   const meta = await (await fetch(origin + '/.well-known/oauth-authorization-server')).json();
   const verifier = randomBytes(32).toString('base64url');
   const query = {
-    client_id: 'dev-client', redirect_uri, response_type: 'code',
+    client_id: registered?.client_id ?? 'dev-client', redirect_uri: callbackUri, response_type: 'code',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256', state: 'test-state', scope, resource
   };
@@ -106,7 +122,7 @@ async function authorization(f, service = 'speech', scope = 'speech:send offline
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('referrer-policy'), 'strict-origin');
     const csp = r.headers.get('content-security-policy');
-    assert.ok(csp.includes("form-action 'self' " + new URL(redirect_uri).origin + ";"));
+    assert.ok(csp.includes("form-action 'self' " + new URL(callbackUri).origin + ";"));
     assert.match(csp, /frame-ancestors 'none'/);
     const value = (await r.text()).match(/name="nonce" value="([a-f0-9]+)"/)?.[1];
     assert.ok(value);
@@ -126,14 +142,22 @@ async function authorization(f, service = 'speech', scope = 'speech:send offline
     const result = await request(consent.url, form({ nonce: await nonce(consent), decision }));
     assert.equal(result.status, 303);
     const callback = new URL((await next(result)).headers.get('location'));
-    assert.equal(callback.origin + callback.pathname, redirect_uri);
+    assert.equal(callback.origin + callback.pathname, callbackUri);
     assert.equal(callback.searchParams.get('state'), query.state);
     return callback.searchParams;
   }
-  const exchange = (code, overrides) => request(meta.token_endpoint, tokenForm({
-    grant_type: 'authorization_code', code, redirect_uri, code_verifier: verifier, resource,
-    client_id: query.client_id, client_secret: f.secret, ...overrides
-  }));
+  const exchange = (code, overrides) => {
+    const credentials = { client_id: query.client_id, client_secret: registered?.client_secret ?? f.secret };
+    const basic = registered?.token_endpoint_auth_method === 'client_secret_basic';
+    const opts = tokenForm({
+      grant_type: 'authorization_code', code, redirect_uri: callbackUri, code_verifier: verifier, resource,
+      ...(!basic && credentials), ...overrides
+    });
+    if (basic) opts.headers = {
+      Authorization: 'Basic ' + Buffer.from(credentials.client_id + ':' + credentials.client_secret).toString('base64')
+    };
+    return request(meta.token_endpoint, opts);
+  };
   return { begin, complete, exchange, meta, query, resource };
 }
 
@@ -771,4 +795,224 @@ test('all-tools sends a side-effecting request at most once and applies the conf
   assert.equal((await client.callTool(params)).isError, true);
   assert.equal(mock.count('tools/list'), 2);
   assert.equal(mock.count('tools/call'), 1);
+});
+
+// Callback URIs are compared as strings. No request ever leaves loopback.
+const googleCallback = 'https://oauth-redirect.googleusercontent.com/r/example-client';
+const geminiRegistration = { redirectUris: [googleCallback], services: ['library'] };
+const registration = {
+  client_name: 'Example client', redirect_uris: [googleCallback],
+  token_endpoint_auth_method: 'client_secret_post', grant_types: ['authorization_code', 'refresh_token'],
+  response_types: ['code'], scope: 'library:read offline_access'
+};
+const register = (f, body = registration, overrides) => fetch(f.origin + '/register', {
+  method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body), ...overrides
+});
+
+test('Gemini DCR requires owner approval and PKCE before service-scoped tool access', async t => {
+  const f = await fixture(t, { geminiRegistration });
+  const meta = await (await fetch(f.origin + '/.well-known/oauth-authorization-server')).json();
+  assert.equal(meta.registration_endpoint, f.origin + '/register');
+  assert.deepEqual(meta.response_types_supported, ['code']);
+  assert.deepEqual(meta.code_challenge_methods_supported, ['S256']);
+  const created = await register(f);
+  assert.equal(created.status, 201);
+  assert.equal(created.headers.get('cache-control'), 'no-store');
+  assert.equal(created.headers.get('pragma'), 'no-cache');
+  const client = await created.json();
+  assert.ok(client.client_id.startsWith('dcr_') && client.client_secret.length >= 32);
+  assert.equal(client.client_secret_expires_at - client.client_id_issued_at, 30 * 86400);
+  assert.deepEqual(client.redirect_uris, registration.redirect_uris);
+  assert.equal(client.token_endpoint_auth_method, 'client_secret_post');
+  for (const key of ['registration_access_token', 'registration_client_uri', 'access_token', 'refresh_token']) {
+    assert.equal(Object.hasOwn(client, key), false);
+  }
+  const path = '/mcp/library';
+  for (const bearer of [null, client.client_id, client.client_secret]) {
+    assert.equal((await f.mcp(path, bearer, 'tools/list')).status, 401);
+  }
+  const flow = () => authorization(f, 'library', registration.scope, client);
+  const { begin, query } = await flow();
+  const { code_challenge, code_challenge_method, ...noPkce } = query;
+  for (const params of [noPkce, { ...query, code_challenge_method: 'plain' },
+    { ...query, resource: f.origin + '/mcp/speech' }, { ...query, scope: 'speech:send' }]) {
+    const failed = await begin(params);
+    const callback = new URL(failed.headers.get('location'));
+    assert.equal(callback.origin + callback.pathname, googleCallback);
+    assert.ok(callback.searchParams.has('error'));
+    assert.equal(callback.searchParams.has('code'), false);
+  }
+  const invalid = await begin({ ...query, redirect_uri: googleCallback + '-other' });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.headers.has('location'), false);
+  const denied = await (await flow()).complete('deny');
+  assert.equal(denied.get('error'), 'access_denied');
+  assert.equal(denied.has('code'), false);
+  assert.equal((await f.mcp(path, client.client_secret, 'tools/list')).status, 401);
+  const consent = await flow();
+  const code = (await consent.complete('allow', text => {
+    assert.match(text, /自動登録.*申告名は未確認/);
+    assert.ok(text.includes(googleCallback) && text.includes(client.client_id));
+    assert.ok(text.includes('find_books') && !text.includes('appdock_speech_speak'));
+    assert.ok(!text.includes(client.client_secret));
+  })).get('code');
+  const response = await consent.exchange(code);
+  assert.equal(response.status, 200);
+  const tokens = await response.json();
+  assert.ok(tokens.access_token && tokens.refresh_token);
+  const listed = await (await f.mcp(path, tokens.access_token, 'tools/list')).json();
+  assert.deepEqual(listed.result.tools.map(x => x.name), ['find_books']);
+  assert.equal((await f.mcp('/mcp/speech', tokens.access_token, 'tools/list')).status, 401);
+  const refreshed = await fetch(meta.token_endpoint, tokenForm({
+    grant_type: 'refresh_token', refresh_token: tokens.refresh_token, resource: consent.resource,
+    client_id: client.client_id, client_secret: client.client_secret
+  }));
+  assert.equal(refreshed.status, 200);
+  const next = await refreshed.json();
+  assert.notEqual(next.refresh_token, tokens.refresh_token);
+  assert.equal((await f.mcp(path, next.access_token, 'tools/list')).status, 200);
+  const manual = await authorization(f);
+  const manualCode = (await manual.complete('allow', text => {
+    assert.match(text, /手動登録/);
+    assert.ok(!text.includes('自動登録'));
+  })).get('code');
+  assert.equal((await manual.exchange(manualCode)).status, 200);
+});
+
+test('Gemini DCR defaults to client_secret_basic and authorization code only', async t => {
+  const f = await fixture(t, { geminiRegistration });
+  const response = await register(f, { redirect_uris: [googleCallback] });
+  assert.equal(response.status, 201);
+  const client = await response.json();
+  assert.equal(client.token_endpoint_auth_method, 'client_secret_basic');
+  assert.deepEqual(client.grant_types, ['authorization_code']);
+  const flow = await authorization(f, 'library', 'library:read', client);
+  const authorized = await flow.exchange((await flow.complete()).get('code'));
+  assert.equal(authorized.status, 200);
+  const tokens = await authorized.json();
+  assert.ok(tokens.access_token && !tokens.refresh_token);
+  assert.equal((await f.mcp('/mcp/library', tokens.access_token, 'tools/list')).status, 200);
+});
+
+test('Gemini DCR keeps registration, grants and credentials isolated across restarts and profile changes', async t => {
+  const policy = { ...geminiRegistration, services: ['speech', 'library'] };
+  const f = await fixture(t, { geminiRegistration: policy });
+  const first = await (await register(f)).json();
+  const second = await (await register(f)).json();
+  assert.ok(first.client_id !== second.client_id && first.client_secret !== second.client_secret);
+  await f.restart();
+  const other = await authorization(f, 'speech', 'speech:send', first);
+  const invalid = new URL((await other.begin()).headers.get('location'));
+  assert.equal(invalid.searchParams.get('error'), 'invalid_target');
+  const flow = await authorization(f, 'library', registration.scope, first);
+  const grant = await flow.exchange((await flow.complete()).get('code'));
+  const tokens = await grant.json();
+  assert.ok(tokens.access_token);
+  const check = async () => (await f.mcp('/mcp/library', tokens.access_token, 'tools/list')).status;
+  await f.restart();
+  assert.equal(await check(), 200);
+  await f.restart({ geminiRegistration });
+  assert.equal(await check(), 401);
+  await f.restart();
+  assert.equal(await check(), 401);
+  const fresh = await (await register(f)).json();
+  const consent = await authorization(f, 'library', registration.scope, fresh);
+  const freshToken = await (await consent.exchange((await consent.complete()).get('code'))).json();
+  assert.equal((await f.mcp('/mcp/library', freshToken.access_token, 'tools/list')).status, 200);
+  await f.restart({ geminiRegistration: undefined });
+  assert.equal((await register(f)).status, 404);
+  const meta = await (await fetch(f.origin + '/.well-known/oauth-authorization-server')).json();
+  assert.equal(Object.hasOwn(meta, 'registration_endpoint'), false);
+  await f.restart();
+  assert.equal((await f.mcp('/mcp/library', freshToken.access_token, 'tools/list')).status, 401);
+});
+
+test('Gemini DCR checks assigned callback and metadata, leaving no registrations on rejection', async t => {
+  const f = await fixture(t, { geminiRegistration });
+  for (const change of [
+    { redirect_uris: [] }, { redirect_uris: [googleCallback, googleCallback] },
+    { redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/different-client'] },
+    { redirect_uris: [googleCallback, 'https://client.example.org/callback'] },
+    { redirect_uris: [googleCallback + '?version=1'] }
+  ]) {
+    const response = await register(f, { ...registration, ...change });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.has('location'), false);
+    assert.deepEqual(await response.json(), { error: 'invalid_redirect_uri' });
+  }
+  for (const change of [
+    { client_id: 'dev-client' }, { client_secret: 'supplied' }, { services: ['speech'] },
+    { scope: 'speech:send' }, { grant_types: ['client_credentials'] }
+  ]) {
+    const response = await register(f, { ...registration, ...change });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'invalid_client_metadata' });
+  }
+  const limited = await register(f);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('retry-after'), '60');
+  assert.equal(f.db.prepare('SELECT count(*) AS total FROM gemini_clients').get().total, 0);
+  assert.equal((await f.mcp('/mcp/speech-key', f.key, 'tools/list')).status, 200);
+});
+
+test('Gemini DCR accepts bounded JSON only and exposes no management routes', async t => {
+  const f = await fixture(t, { geminiRegistration });
+  assert.equal((await fetch(f.origin + '/register')).status, 405);
+  assert.equal((await fetch(f.origin + '/reg')).status, 404);
+  assert.equal((await register(f, registration, { headers: { 'Content-Type': 'text/plain' } })).status, 415);
+  assert.equal((await register(f, { ...registration, client_name: 'a'.repeat(4200) })).status, 413);
+  for (const change of [
+    { client_name: ' ' }, { token_endpoint_auth_method: 'none' }, { response_types: ['token'] },
+    { client_uri: 'https://client.example.org' }, { application_type: 'native' }
+  ]) assert.equal((await register(f, { ...registration, ...change })).status, 400);
+  assert.equal((await register(f, [])).status, 400);
+  const response = await register(f);
+  assert.equal(response.status, 201);
+  const client = await response.json();
+  assert.equal((await fetch(f.origin + '/register/' + client.client_id)).status, 404);
+});
+
+test('Gemini DCR pending registrations are bounded and expire before approval', async t => {
+  const f = await fixture(t, { geminiRegistration });
+  const first = await (await register(f)).json();
+  for (let i = 1; i < 8; i++) assert.equal((await register(f)).status, 201);
+  assert.equal((await register(f)).status, 429);
+  const lookup = f.db.prepare('SELECT expires, approved FROM gemini_clients WHERE id=?');
+  const row = lookup.get(first.client_id);
+  assert.equal(row.approved, 0);
+  assert.equal(row.expires, first.client_id_issued_at + 900);
+  f.db.prepare('UPDATE gemini_clients SET expires=0 WHERE id=?').run(first.client_id);
+  const stale = await authorization(f, 'library', registration.scope, first);
+  const refused = await stale.begin();
+  assert.equal(refused.status, 400);
+  assert.equal(refused.headers.has('location'), false);
+  assert.equal((await register(f)).status, 201);
+  assert.equal(lookup.get(first.client_id), undefined);
+});
+
+test('Gemini DCR does not associate the approval of one resource with another registered service', async t => {
+  const policy = { ...geminiRegistration, services: ['library', 'speech'] };
+  const f = await fixture(t, { geminiRegistration: policy });
+  const client = await (await register(f, { ...registration, scope: 'library:read speech:send offline_access' })).json();
+  const first = await authorization(f, 'library', 'library:read', client);
+  const invalidExchange = await first.exchange((await first.complete()).get('code'),
+    { code_verifier: randomBytes(32).toString('base64url') });
+  assert.equal((await invalidExchange.json()).error, 'invalid_grant');
+  const flow = await authorization(f, 'library', 'library:read', client);
+  const granted = await (await flow.exchange((await flow.complete()).get('code'))).json();
+  const denied = await authorization(f, 'speech', 'speech:send', client);
+  assert.equal((await denied.complete('deny')).get('error'), 'access_denied');
+  assert.equal((await f.mcp('/mcp/speech', granted.access_token, 'tools/list')).status, 401);
+  const sdk = new Client({ name: 'example-client', version: '1.0' }, { versionNegotiation: { mode: { pin: modernVersion } } });
+  t.after(() => sdk.close());
+  await sdk.connect(new StreamableHTTPClientTransport(new URL(flow.resource), {
+    requestInit: { headers: { Authorization: 'Bearer ' + granted.access_token } }
+  }));
+  assert.deepEqual((await sdk.listTools()).tools.map(tool => tool.name), ['find_books']);
+  const row = f.db.prepare('SELECT expires, approved FROM gemini_clients WHERE id=?').get(client.client_id);
+  assert.equal(row.approved, 1);
+  assert.equal(row.expires, client.client_secret_expires_at);
+  f.db.prepare('UPDATE gemini_clients SET expires=0 WHERE id=?').run(client.client_id);
+  assert.equal((await f.mcp('/mcp/library', granted.access_token, 'tools/list')).status, 401);
 });

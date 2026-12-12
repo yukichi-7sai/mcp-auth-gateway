@@ -34,7 +34,7 @@ npm test
 
 1. 設定の `services` に任意のサービス ID を追加し、`upstream` にローカルの接続先を指定します。
 2. `tools` に公開するツールと入力条件を列挙します。外部から変更させない値は `fixedArguments` に置きます。全ツールを許可する場合は `tools` の代わりに `toolMode: "all"` を指定します。
-3. OAuth を使う場合は、許可する `oauthClients[].services` にその ID を追加します。各クライアントに必要なサービスだけを割り当てます。
+3. OAuth では、手動登録なら `oauthClients[].services`、Gemini 用の動的登録なら `geminiRegistration.services` に必要なサービス ID だけを追加します。
 4. 再起動後、権限を与えたクライアントからツール一覧と実際の応答を確認します。
 
 ### 上流の全ツールとスキルを使う
@@ -73,7 +73,7 @@ npm run setup:production -- https://gateway.example.org:10000 "$HOME/.config/gat
 ```
 
 - 初期化先は `~/.config/mcp-auth-gateway-production/` です。任意の保存先を最後の引数に指定できます。初期化は既存ディレクトリを上書きしません。
-- 本番用テンプレートは OAuth 専用です。クライアントごとに新しいシークレットを生成し、管理者パスワードとともに `bootstrap.json` に保存します。開発用キーは生成しません。
+- 本番用テンプレートは OAuth 専用です。手動登録するクライアントごとに新しいシークレットを生成し、管理者パスワードとともに `bootstrap.json` に保存します。開発用キーは生成しません。
 - `bootstrap.json` の内容を安全に保管し、利用するクライアントに必要な ID とシークレットだけを登録します。管理者パスワードをクライアントへ渡さないでください。初期ファイルは保管後に削除してください。
 - `config.json` には署名用秘密鍵やクライアントシークレットが含まれます。ディレクトリは 0700、ファイルは 0600 に保ちます。運用中の設定変更はこのファイルに対して行います。
 
@@ -83,8 +83,15 @@ MCP_GATEWAY_CONFIG="$HOME/.config/mcp-auth-gateway-production/config.json" npm s
 
 初期化と起動はリバースプロキシや Tailscale の設定を変更しません。公開前に [OAuth と Funnel の確認手順](docs/design.md#公開前の確認) と [セキュリティ上の注意](SECURITY.md) を確認してください。
 
-## Gemini での事前登録
+## Gemini のクライアント登録
 
-[Gemini のカスタムアプリ設定](https://support.google.com/gemini/answer/17209137?hl=en)で対象の MCP URL を入力し、詳細設定から事前登録した ID とシークレットを指定します。リダイレクト URI はクライアントが実際に使用する完全な URL を登録します。動的クライアント登録は無効です。利用できる機能や接続条件は [Google の OAuth ガイド](https://developers.google.com/connected-apps/mcp/oauth) と対象アカウントの画面で確認してください。
+[Gemini Apps Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode/usage) には手動登録と動的登録があります。
+
+- **手動登録（既定）**：[カスタムアプリ設定](https://support.google.com/gemini/answer/17209137?hl=en)の詳細設定に事前発行した ID とシークレットを入力します。
+- **動的登録（任意）**：[設定例](examples/gemini-registration.json)の `geminiRegistration` を使うと、登録用の `POST /register` を公開し、認可サーバーのメタデータで案内します。手動登録と併用できます。省略時は登録用 URL はありません。
+
+動的登録の前に、管理者が Google の**実際の戻り先 URL 全体**を確認して設定し、接続を許すサービスを指定します。設定例の `example-client` は架空の値です。Google の案内にあるワイルドカードをそのまま設定することはできません。設定後はクライアント ID とシークレットの手入力を省くための仕組みを使えますが、初回の管理者ログインと許可は必要です。
+
+動的登録はローカルの模擬クライアントで確認しています。Gemini の画面で戻り先を事前に取得できるか、実際の登録要求に含まれる項目、URL の入力だけで接続できるかは未確認です。詳細は[動的登録の条件と制限](docs/design.md#gemini-用の動的登録)を参照してください。
 
 設定項目、互換性、認証フロー、運用上の制約は [設計・運用ガイド](docs/design.md) にまとめています。

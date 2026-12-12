@@ -173,6 +173,7 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
       checkRate(discovery);
       return send(res, 200, metadata.get(path));
     }
+    if (path === '/register' && oauth.register) return oauth.register(req, res);
     if (path.startsWith('/approve/')) {
       checkRate(approvals);
       return oauth.approval(req, res, path);
