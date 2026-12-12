@@ -1,0 +1,41 @@
+{
+  "speech": {
+    "label": "読み上げ",
+    "scope": "speech:send",
+    "auth": ["oauth", "apiKey"],
+    "limits": { "callsPerMinute": 3, "minIntervalMs": 10000, "maxConcurrent": 1 },
+    "fixedFields": ["connectionName"],
+    "tools": {
+      "appdock_speech_speak": {
+        "description": "Submit text for speech playback. Acknowledgment does not confirm playback.",
+        "inputSchema": {
+          "type": "object",
+          "properties": { "text": { "type": "string", "minLength": 1, "maxLength": 400, "pattern": "\\S" } },
+          "required": ["text"],
+          "additionalProperties": false
+        },
+        "successResult": {
+          "structuredContent": { "accepted": true },
+          "content": [{ "type": "text", "text": "Accepted by relay; playback is not confirmed." }]
+        }
+      }
+    }
+  },
+  "game-achievements": {
+    "label": "ゲーム実績の参照",
+    "scope": "games:read",
+    "auth": ["oauth"],
+    "tools": {
+      "steam_summary": {
+        "description": "Read the latest saved Steam aggregate and changes.",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+        "annotations": { "readOnlyHint": true }
+      },
+      "ra_summary": {
+        "description": "Read the latest saved RetroAchievements aggregate and changes.",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+        "annotations": { "readOnlyHint": true }
+      }
+    }
+  }
+}

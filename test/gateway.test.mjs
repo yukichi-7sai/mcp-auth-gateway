@@ -1,0 +1,318 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { buildGateway } from '../src/gateway.mjs';
+import { localConfig } from '../scripts/setup.mjs';
+import sample from '../examples/gateway.json' with { type: 'json' };
+
+const { jwks } = localConfig().config;
+
+async function fixture(t,{forward,upstream,libraryUpstream}={}){
+  const reserve=createServer();
+  reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
+  const port=reserve.address().port;
+  await new Promise(r=>reserve.close(r));
+  const origin='http://127.0.0.1:'+port;
+  const key=randomBytes(32).toString('base64url'), secret=randomBytes(32).toString('base64url');
+  const password=randomBytes(20).toString('base64url'), salt=randomBytes(16);
+  const seen=[];
+  const config={
+    origin,jwks,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
+    services:{
+      library: { ...sample.services.library, upstream: libraryUpstream ?? sample.services.library.upstream },
+      speech:{upstream:upstream??'http://127.0.0.1:18765/mcp',connectionName:'test-target',tools:['appdock_speech_speak'],apiKeyHashes:{test:createHash('sha256').update(key).digest('hex')}},
+      'game-achievements':{upstream:'http://127.0.0.1:18766/mcp',tools:['steam_summary']}
+    },
+    oauthClients:[{id:'dev-client',secret,redirectUris:['http://127.0.0.1:40899/callback'],services:['speech', 'library']}]
+  };
+  const db=new DatabaseSync(':memory:');
+  const server=buildGateway(config,{db,forward:(upstream||libraryUpstream)?undefined:forward??(async (_entry,name,args)=>{seen.push({name,args});return {content:[{type:'text',text:'test result'}]};})});
+  server.listen(port,'127.0.0.1');await once(server,'listening');
+  t.after(async()=>{await new Promise(r=>server.close(r));db.close();});
+  const mcp=(path,token,method,params)=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+  return {origin,key,secret,password,mcp,seen};
+}
+
+test('fixed key is service-specific and only allowed tools and args are forwarded',async t=>{
+  const {key,mcp,seen,origin}=await fixture(t);
+  const path='/mcp/speech-key';
+  assert.equal((await mcp(path,null,'tools/list')).status,401);
+  assert.equal((await mcp(path,'wrong','tools/list')).status,401);
+  assert.equal((await mcp('/mcp/speech',key,'tools/list')).status,401);
+  assert.equal((await mcp('/mcp/game-achievements-key',key,'tools/list')).status,404);
+  assert.equal((await fetch(origin+'/not-published')).status,404);
+  const listed=await (await mcp(path,key,'tools/list')).json();
+  assert.deepEqual(listed.result.tools.map(x=>x.name),['appdock_speech_speak']);
+  for(const [name,args] of [['steam_summary',{}],['appdock_speech_speak',{text:'ok',connectionName:'other'}],['appdock_speech_speak',{text:'x'.repeat(401)}]]){
+    const r=await (await mcp(path,key,'tools/call',{name,arguments:args})).json();
+    assert.equal(r.result.isError,true);
+  }
+  const r=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'test'}})).json();
+  assert.equal(r.result.structuredContent.accepted,true);
+  assert.deepEqual(seen,[{name:'appdock_speech_speak',args:{text:'test',connectionName:'test-target'}}]);
+  const busy=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'second'}})).json();
+  assert.equal(busy.result.isError,true);
+  assert.equal((await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'x'.repeat(18000)}})).status,413);
+});
+
+const redirect_uri = 'http://127.0.0.1:40899/callback';
+const tokenForm = values => ({ method: 'POST', body: new URLSearchParams(values), redirect: 'manual' });
+
+async function authorization(f, service = 'speech', scope = 'speech:send offline_access') {
+  const { origin, password } = f;
+  const resource = origin + '/mcp/' + service;
+  const meta = await (await fetch(origin + '/.well-known/oauth-authorization-server')).json();
+  const verifier = randomBytes(32).toString('base64url');
+  const query = {
+    client_id: 'dev-client', redirect_uri, response_type: 'code',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+    code_challenge_method: 'S256', state: 'test-state', scope, resource
+  };
+  const cookies = new Map();
+  async function request(url, opts = {}) {
+    const target = new URL(url, origin);
+    assert.equal(target.origin, origin);
+    const cookie = [...cookies].map(([k, v]) => k + '=' + v).join('; ');
+    const r = await fetch(target, { ...opts, redirect: 'manual', headers: { cookie, ...opts.headers } });
+    for (const c of r.headers.getSetCookie()) {
+      const pair = c.split(';')[0];
+      const i = pair.indexOf('=');
+      if (pair.slice(i + 1)) cookies.set(pair.slice(0, i), pair.slice(i + 1));
+      else cookies.delete(pair.slice(0, i));
+    }
+    return r;
+  }
+  const begin = params => request(meta.authorization_endpoint + '?' + new URLSearchParams(params ?? query));
+  const next = r => request(r.headers.get('location'));
+  const form = values => ({ ...tokenForm(values), headers: { Origin: origin } });
+  async function nonce(r) {
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('referrer-policy'), 'strict-origin');
+    const csp = r.headers.get('content-security-policy');
+    assert.ok(csp.includes("form-action 'self' " + new URL(redirect_uri).origin + ";"));
+    assert.match(csp, /frame-ancestors 'none'/);
+    const value = (await r.text()).match(/name="nonce" value="([a-f0-9]+)"/)?.[1];
+    assert.ok(value);
+    return value;
+  }
+  async function complete(decision = 'allow') {
+    const first = await begin();
+    assert.match(first.headers.get('location') ?? '', /\/approve\//);
+    const login = await next(first);
+    const loginToken = await nonce(login);
+    const bad = await request(login.url, form({ nonce: 'invalid', password, decision: 'login' }));
+    assert.equal(bad.status, 403);
+    const logged = await request(login.url, form({ nonce: loginToken, password, decision: 'login' }));
+    assert.equal(logged.status, 303);
+    const consent = await next(await next(logged));
+    const result = await request(consent.url, form({ nonce: await nonce(consent), decision }));
+    assert.equal(result.status, 303);
+    const callback = new URL((await next(result)).headers.get('location'));
+    assert.equal(callback.origin + callback.pathname, redirect_uri);
+    assert.equal(callback.searchParams.get('state'), query.state);
+    return callback.searchParams;
+  }
+  const exchange = (code, overrides) => request(meta.token_endpoint, tokenForm({
+    grant_type: 'authorization_code', code, redirect_uri, code_verifier: verifier, resource,
+    client_id: query.client_id, client_secret: f.secret, ...overrides
+  }));
+  return { begin, complete, exchange, meta, query, resource };
+}
+
+test('pre-registered OAuth client with PKCE, owner login, explicit consent, access and refresh', async t => {
+  const f = await fixture(t);
+  const { origin, secret, mcp } = f;
+  const { begin, complete, exchange, meta, query, resource } = await authorization(f);
+  const challenge = await mcp('/mcp/speech', null, 'tools/list');
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.headers.get('www-authenticate'), /resource_metadata/);
+  const metadata = await (await fetch(origin + '/.well-known/oauth-protected-resource/mcp/speech')).json();
+  assert.equal(metadata.resource, resource);
+  assert.deepEqual(metadata.scopes_supported, ['speech:send']);
+  const denied = await begin({ ...query, resource: origin + '/mcp/game-achievements' });
+  assert.equal(new URL(denied.headers.get('location')).searchParams.get('error'), 'invalid_target');
+  const code = (await complete()).get('code');
+  assert.ok(code);
+  const tokens = await exchange(code);
+  assert.equal(tokens.status, 200);
+  const payload = await tokens.json();
+  assert.ok(payload.access_token && payload.refresh_token);
+  assert.equal((await mcp('/mcp/speech', payload.access_token, 'tools/list')).status, 200);
+  assert.equal((await mcp('/mcp/game-achievements', payload.access_token, 'tools/list')).status, 401);
+  const refreshed = await fetch(meta.token_endpoint, tokenForm({
+    grant_type: 'refresh_token', refresh_token: payload.refresh_token,
+    resource, client_id: 'dev-client', client_secret: secret
+  }));
+  assert.equal(refreshed.status, 200);
+  const afterRefresh = await refreshed.json();
+  assert.notEqual(afterRefresh.access_token, payload.access_token);
+  assert.notEqual(afterRefresh.refresh_token, payload.refresh_token);
+  assert.equal((await mcp('/mcp/speech', afterRefresh.access_token, 'tools/list')).status, 200);
+});
+
+test('owner denial returns access_denied and no code', async t => {
+  const flow = await authorization(await fixture(t));
+  const result = await flow.complete('deny');
+  assert.equal(result.get('error'), 'access_denied');
+  assert.equal(result.has('code'), false);
+});
+
+test('pre-registration, S256 and redirect binding are enforced', async t => {
+  const f = await fixture(t);
+  const { begin, query } = await authorization(f);
+  const { code_challenge, code_challenge_method, ...noPkce } = query;
+  for (const params of [noPkce, { ...query, code_challenge_method: 'plain' }]) {
+    const response = await begin(params);
+    const callback = new URL(response.headers.get('location'));
+    assert.ok(callback.searchParams.get('error'));
+    assert.equal(callback.searchParams.has('code'), false);
+  }
+  const wrong = await begin({ ...query, redirect_uri: redirect_uri + '/other' });
+  assert.equal(wrong.status, 400);
+  assert.equal(wrong.headers.get('location'), null);
+  for (const change of [{ code_verifier: randomBytes(32).toString('base64url') }, { redirect_uri: redirect_uri + '/other' }]) {
+    const flow = await authorization(f);
+    const response = await flow.exchange((await flow.complete()).get('code'), change);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'invalid_grant');
+  }
+});
+
+test('a config-only tool gets an independent audience, a validated public schema and private fixed arguments', async t => {
+  const f = await fixture(t);
+  const flow = await authorization(f, 'library', 'library:read');
+  const token = await flow.exchange((await flow.complete()).get('code'));
+  assert.equal(token.status, 200);
+  const { access_token } = await token.json();
+  const path = '/mcp/library';
+  const listed = await (await f.mcp(path, access_token, 'tools/list')).json();
+  assert.deepEqual(listed.result.tools.map(t => t.name), ['find_books']);
+  assert.equal(listed.result.tools[0].annotations.readOnlyHint, true);
+  assert.equal(listed.result.tools[0].inputSchema.properties.limit.maximum, 10);
+  assert.doesNotMatch(JSON.stringify(listed), /fixedArguments|collection|catalog_search/);
+  assert.equal((await f.mcp('/mcp/speech', access_token, 'tools/list')).status, 401);
+  const call = async args => (await (await f.mcp(path, access_token, 'tools/call', {
+    name: 'find_books', arguments: args
+  })).json()).result;
+  for (const args of [{}, { title: ' ' }, { title: 'MCP', limit: 11 }, { title: 'MCP', collection: 'other' }]) {
+    assert.equal((await call(args)).isError, true);
+  }
+  assert.equal((await call({ title: 'MCP', limit: 2 })).content[0].text, 'test result');
+  assert.deepEqual(f.seen, [{ name: 'catalog_search', args: { title: 'MCP', limit: 2, collection: 'public' } }]);
+});
+
+test('startup rejects non-local upstreams and unknown tools',()=>{
+  const base={origin:'http://127.0.0.1:18873',cookieKey:'a'.repeat(64),passwordHash:'a'.repeat(32)+':'+ 'b'.repeat(128)};
+  const build=(upstream,tools)=>buildGateway({...base,services:{speech:{upstream,tools,connectionName:'fixture'}}});
+  assert.throws(()=>build('https://example.com/mcp',['appdock_speech_speak']),/loopback/);
+  assert.throws(()=>build('http://127.0.0.1:18765/mcp',['unknown']),/allowlist/);
+});
+
+async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false } = {}) {
+  const seen = [], deletes = [], closed = [];
+  const sessionId = stateful ? randomBytes(16).toString('hex') : undefined;
+  let session;
+  async function connect() {
+    const mcp = new Server({ name: 'mock-relay', version: '1.0.0' }, { capabilities: { tools: {} } });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: stateful ? () => sessionId : undefined,
+      enableJsonResponse: true,
+      onsessionclosed: id => { closed.push(id); }
+    });
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+      seen.push(params);
+      if (toolTimeout) return new Promise(() => {});
+      return { structuredContent: { accepted: true }, content: [{ type: 'text', text: 'mock result' }] };
+    });
+    await mcp.connect(transport);
+    return { mcp, transport };
+  }
+  if (stateful) session = await connect();
+  const mock = createServer((req, res) => void (async () => {
+    if (req.method === 'DELETE') {
+      deletes.push(req.headers['mcp-session-id']);
+      if (cleanup === 'unsupported') { res.writeHead(405).end(); return; }
+      if (cleanup === 'timeout') return;
+    }
+    const { mcp, transport } = session ?? await connect();
+    if (!session) res.once('close', () => void mcp.close());
+    await transport.handleRequest(req, res);
+  })().catch(() => { res.statusCode = 500; res.end(); }));
+  mock.listen(0, '127.0.0.1'); await once(mock, 'listening');
+  t.after(async () => {
+    await session?.mcp.close();
+    await new Promise(resolve => {
+      mock.close(resolve);
+      mock.closeAllConnections();
+    });
+  });
+  return { seen, deletes, closed, sessionId, url: 'http://127.0.0.1:' + mock.address().port };
+}
+
+test('end-to-end gateway forwards speech to a separate mock MCP HTTP server',async t=>{
+  const { seen, deletes, url } = await mockUpstream(t);
+  const f = await fixture(t, { upstream: url + '/mcp' });
+  const r=await f.mcp('/mcp/speech-key',f.key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'fixture message'}});
+  const result=await r.json();
+  assert.equal(result.result.structuredContent?.accepted,true,JSON.stringify(result));
+  assert.deepEqual(seen,[{name:'appdock_speech_speak',arguments:{text:'fixture message',connectionName:'test-target'}}]);
+  assert.deepEqual(deletes, [], 'stateless upstreams receive no session cleanup request');
+});
+
+for (const cleanup of [undefined, 'unsupported', 'timeout']) {
+  test('stateful upstream cleanup preserves the tool result: ' + (cleanup ?? 'accepted'), { timeout: 4000 }, async t => {
+    const { seen, deletes, closed, sessionId, url } = await mockUpstream(t, { stateful: true, cleanup });
+    const f = await fixture(t, { upstream: url + '/mcp' });
+    const response = await f.mcp('/mcp/speech-key', f.key, 'tools/call',
+      { name: 'appdock_speech_speak', arguments: { text: 'fixture message' } });
+    const { result } = await response.json();
+    assert.equal(result.structuredContent?.accepted, true);
+    assert.equal(seen.length, 1);
+    assert.deepEqual(deletes, [sessionId]);
+    assert.deepEqual(closed, cleanup ? [] : [sessionId]);
+  });
+}
+
+test('stateful upstream is cleaned up even after a tool timeout', { timeout: 12_000 }, async t => {
+  const { seen, deletes, closed, sessionId, url } = await mockUpstream(t, { stateful: true, toolTimeout: true });
+  const f = await fixture(t, { upstream: url + '/mcp' });
+  const response = await f.mcp('/mcp/speech-key', f.key, 'tools/call',
+    { name: 'appdock_speech_speak', arguments: { text: 'fixture message' } });
+  const { result } = await response.json();
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, 'Upstream request failed');
+  assert.equal(seen.length, 1);
+  assert.deepEqual(deletes, [sessionId]);
+  assert.deepEqual(closed, [sessionId]);
+});
+
+test('MCP SDK can initialize and call a new configured tool over HTTP through the gateway', async t => {
+  const { seen, url } = await mockUpstream(t);
+  const f = await fixture(t, { libraryUpstream: url + '/api/catalog/mcp' });
+  const flow = await authorization(f, 'library', 'library:read');
+  const token = await flow.exchange((await flow.complete()).get('code'));
+  const { access_token } = await token.json();
+  assert.ok(access_token);
+  const client = new Client({ name: 'mock-client', version: '1.0.0' });
+  const transport = new StreamableHTTPClientTransport(new URL(flow.resource), {
+    requestInit: { headers: { Authorization: 'Bearer ' + access_token } }
+  });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map(tool => tool.name), ['find_books']);
+    const result = await client.callTool({ name: 'find_books', arguments: { title: 'MCP' } });
+    assert.equal(result.content[0].text, 'mock result');
+    assert.deepEqual(seen, [{ name: 'catalog_search', arguments: { title: 'MCP', collection: 'public' } }]);
+  } finally {
+    await client.close();
+  }
+});

@@ -1,0 +1,177 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { request } from 'node:http';
+import { mkdtempSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { buildGateway } from '../src/gateway.mjs';
+import { localConfig, productionConfig, saveConfig } from '../scripts/setup.mjs';
+import sample from '../examples/gateway.json' with { type: 'json' };
+import speech from '../examples/speech.json' with { type: 'json' };
+
+const local = localConfig();
+const production = productionConfig('https://gateway.example.org:10000', sample);
+
+async function fixture(t, config) {
+  const db = new DatabaseSync(':memory:');
+  const server = buildGateway(config, { db, forward: async () => ({ content: [] }) });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    db.close();
+  });
+  // Simulate TLS termination. All requests stay on the ephemeral loopback listener.
+  return (path, { key, method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: server.address().port, path, method,
+      headers: {
+        Host: new URL(config.origin).host,
+        Accept: 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+        ...(key ? { Authorization: 'Bearer ' + key } : {}), ...headers
+      }
+    }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({
+        status: res.statusCode, headers: res.headers, json: () => JSON.parse(body)
+      }));
+    });
+    req.on('error', reject);
+    req.end(method === 'POST' ? JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) : undefined);
+  });
+}
+
+for (const port of [8443, 10000]) {
+  test('OAuth discovery retains the complete public origin on port ' + port, async t => {
+    const origin = 'https://gateway.example.org:' + port;
+    const call = await fixture(t, {
+      ...production.config, origin, services: { ...sample.services, ...speech.services },
+      oauthClients: [{ ...production.config.oauthClients[0], services: ['library', 'speech'] }]
+    });
+    for (const [id, scope] of [['library', 'library:read'], ['speech', 'speech:send']]) {
+      const path = '/mcp/' + id;
+      const metadata = '/.well-known/oauth-protected-resource' + path;
+      const response = await call(path, { method: 'POST' });
+      assert.equal(response.status, 401);
+      assert.equal(response.headers['www-authenticate'],
+        'Bearer resource_metadata="' + origin + metadata + '", scope="' + scope + '"');
+      assert.deepEqual((await call(metadata)).json(), {
+        resource: origin + path, scopes_supported: [scope], authorization_servers: [origin],
+        bearer_methods_supported: ['header']
+      });
+      assert.equal((await call(path + '-key')).status, 404);
+    }
+    for (const suffix of ['oauth-authorization-server', 'openid-configuration']) {
+      const res = await call('/.well-known/' + suffix);
+      assert.equal(res.status, 200);
+      const meta = res.json();
+      assert.equal(meta.issuer, origin);
+      assert.equal(meta.authorization_endpoint, origin + '/auth');
+      assert.equal(meta.token_endpoint, origin + '/token');
+      assert.equal(meta.jwks_uri, origin + '/jwks');
+      assert.deepEqual(meta.code_challenge_methods_supported, ['S256']);
+      assert.deepEqual(meta.response_types_supported, ['code']);
+      assert.deepEqual(meta.grant_types_supported.sort(), ['authorization_code', 'refresh_token']);
+      assert.deepEqual(meta.scopes_supported.sort(), ['library:read', 'offline_access', 'openid', 'speech:send']);
+      for (const key of ['registration_endpoint', 'userinfo_endpoint', 'end_session_endpoint', 'pushed_authorization_request_endpoint']) {
+        assert.equal(Object.hasOwn(meta, key), false);
+      }
+    }
+    assert.equal((await call('/jwks')).status, 200);
+    assert.equal((await call('/.well-known/oauth-protected-resource')).status, 404);
+    assert.equal((await call('/register', { method: 'POST' })).status, 404);
+    assert.equal((await call('/mcp/library', { headers: { Host: 'gateway.example.org' } })).status, 421);
+  });
+}
+
+test('authentication failures, authenticated requests and discovery have independent budgets', async t => {
+  const config = structuredClone(local.config);
+  config.services.speech.limits.requestsPerMinute = 1;
+  const call = await fixture(t, config);
+  const path = '/mcp/speech-key';
+  const good = { key: local.bootstrap.localTestApiKey, method: 'POST' };
+  const first = await call(path);
+  assert.equal(first.status, 401);
+  assert.equal(first.headers['www-authenticate'], 'Bearer realm="mcp-api-key"');
+  assert.equal((await call(path)).status, 429);
+  assert.equal((await call(path, good)).status, 200);
+  assert.equal((await call(path, good)).status, 429);
+  assert.equal((await call('/.well-known/oauth-authorization-server')).status, 200);
+});
+
+test('API key access is explicit and cannot silently enable OAuth-only tools', async t => {
+  const config = structuredClone(local.config);
+  config.services.speech.auth = ['apiKey'];
+  const call = await fixture(t, config);
+  assert.equal((await call('/mcp/speech')).status, 404);
+  assert.equal((await call('/.well-known/oauth-protected-resource/mcp/speech')).status, 404);
+  assert.equal((await call('/.well-known/oauth-authorization-server')).status, 404);
+  assert.equal((await call('/mcp/speech-key', { key: local.bootstrap.localTestApiKey, method: 'POST' })).status, 200);
+  const apiKeyHashes = config.services.speech.apiKeyHashes;
+  const service = { ...sample.services.library, apiKeyHashes };
+  assert.throws(() => buildGateway({ ...config, services: { library: service } }), /apiKey auth/);
+  const legacy = { upstream: service.upstream, tools: ['steam_summary'], apiKeyHashes };
+  assert.throws(() => buildGateway({ ...config, services: { 'game-achievements': legacy } }), /apiKey auth/);
+});
+
+test('ambiguous service routes and unsafe or incomplete tool configs fail at startup', () => {
+  const service = sample.services.library;
+  const build = (s, name = 'library') => buildGateway({ ...local.config, services: { [name]: s } });
+  assert.throws(() => build(service, 'library-key'), /Invalid service/);
+  assert.throws(() => build({ ...service, upstream: 'http://127.0.0.1:18873/mcp' }), /loopback/);
+  assert.throws(() => build({ ...service, limits: { callsPerMinute: 0 } }), /limit/);
+  assert.throws(() => build({ ...service, tools: {} }), /allowlist/);
+  const tool = service.tools.find_books;
+  const change = values => build({ ...service, tools: { search: { ...tool, ...values } } });
+  assert.throws(() => change({ fixedArguments: { title: 'test' } }), /Fixed/);
+  assert.throws(() => change({ inputSchema: { type: 'object', properties: {} } }), /closed/);
+  assert.throws(() => change({ upstreamURL: 'unused' }), /unknown settings/);
+});
+
+test('local keys cannot follow a config into production, including old unmarked configs', () => {
+  const origin = 'https://gateway.example.org:10000';
+  assert.throws(() => buildGateway({ ...local.config, origin }), /separate production/);
+  const legacy = {
+    ...local.config, environment: undefined, origin,
+    services: { speech: {
+      upstream: 'http://127.0.0.1:18874/mcp', connectionName: 'local-test',
+      tools: ['appdock_speech_speak'], apiKeyHashes: local.config.services.speech.apiKeyHashes
+    } }
+  };
+  assert.throws(() => buildGateway(legacy), /local-test key/);
+  assert.throws(() => productionConfig(origin, { ...sample, services: local.config.services }), /OAuth-only/);
+});
+
+test('production setup generates private credentials with no test key and never overwrites a directory', t => {
+  const parent = mkdtempSync(join(tmpdir(), 'mcp-gateway-test-'));
+  const directory = join(parent, 'config');
+  t.after(() => {
+    for (const file of ['bootstrap.json', 'config.json']) {
+      const target = join(directory, file);
+      if (statSync(target, { throwIfNoEntry: false })) unlinkSync(target);
+    }
+    if (statSync(directory, { throwIfNoEntry: false })) rmdirSync(directory);
+    rmdirSync(parent);
+  });
+  saveConfig(production, directory);
+  const read = file => JSON.parse(readFileSync(join(directory, file), 'utf8'));
+  assert.deepEqual(readdirSync(directory).sort(), ['bootstrap.json', 'config.json']);
+  const config = read('config.json');
+  const bootstrap = read('bootstrap.json');
+  assert.equal(config.environment, 'production');
+  assert.equal(config.services.library.apiKeyHashes, undefined);
+  assert.equal(bootstrap.localTestApiKey, undefined);
+  assert.ok(config.oauthClients[0].secret === bootstrap.oauthClientSecrets['example-client']);
+  assert.ok(!JSON.stringify(config).includes(bootstrap.password));
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(directory).mode & 0o777, 0o700);
+    for (const file of readdirSync(directory)) assert.equal(statSync(join(directory, file)).mode & 0o777, 0o600);
+  }
+  assert.throws(() => saveConfig(local, directory), { code: 'EEXIST' });
+  assert.equal(read('config.json').environment, 'production');
+});

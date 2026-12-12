@@ -1,0 +1,36 @@
+{
+  "services": {
+    "library": {
+      "label": "Catalog search",
+      "upstream": "http://127.0.0.1:18875/mcp",
+      "scope": "library:read",
+      "auth": ["oauth"],
+      "limits": { "requestsPerMinute": 120, "callsPerMinute": 20, "maxConcurrent": 2 },
+      "tools": {
+        "find_books": {
+          "description": "Find books by title in the public catalog.",
+          "upstreamTool": "catalog_search",
+          "annotations": { "readOnlyHint": true },
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "title": { "type": "string", "pattern": "\\S", "maxLength": 120 },
+              "limit": { "type": "integer", "minimum": 1, "maximum": 10 }
+            },
+            "required": ["title"],
+            "additionalProperties": false
+          },
+          "fixedArguments": { "collection": "public" }
+        }
+      }
+    }
+  },
+  "oauthClients": [
+    {
+      "id": "example-client",
+      "name": "Example client",
+      "redirectUris": ["https://client.example.org/callback"],
+      "services": ["library"]
+    }
+  ]
+}
