@@ -233,6 +233,17 @@ test('Gemini-only production template retains exact HTTPS metadata and isolates 
   assert.equal((await call('/mcp/library-key', { method: 'POST' })).status, 404);
 });
 
+test('Gemini registration requires an explicit, unambiguous production callback policy', () => {
+  const origin = 'https://gateway.example.org';
+  const profile = { services: ['library'], googleProductionCallbacks: true };
+  const setup = changes => productionConfig(origin, { ...gemini, geminiRegistration: { ...profile, ...changes } });
+  assert.deepEqual(setup({}).config.geminiRegistration, profile);
+  assert.throws(() => setup({ redirectUris: gemini.geminiRegistration.redirectUris }), /googleProductionCallbacks/);
+  for (const googleProductionCallbacks of ['true', null, 1, false, undefined]) {
+    assert.throws(() => setup({ googleProductionCallbacks }), /googleProductionCallbacks|exact Google HTTPS callbacks/);
+  }
+});
+
 test('Gemini registration requires a complete, distinct OAuth profile and explicit callback IDs', () => {
   const origin = 'https://gateway.example.org';
   const change = fields => productionConfig(origin, { ...gemini, geminiRegistration: { ...gemini.geminiRegistration, ...fields } });

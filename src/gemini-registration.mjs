@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { checkRate, fail, perMinute, readBody, send, sha } from './http.mjs';
 
 // Only single, literal callback identifiers on the documented Google hosts.
-// The operator must also list each complete URI. Never fetch client metadata.
+// Production bootstrap relaxes admission only, never the per-client URI match.
 const callback = /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ar]\/[A-Za-z0-9_-][A-Za-z0-9._~-]{0,255}$/;
+const validCallback = uri => typeof uri === 'string' && callback.test(uri) && new URL(uri).href === uri;
 const fields = new Set([
   'client_name', 'redirect_uris', 'application_type', 'token_endpoint_auth_method',
   'grant_types', 'response_types', 'scope'
@@ -16,12 +17,15 @@ const lifetime = 30 * 86400;
 
 export function geminiPolicy(profile, resources) {
   if (profile === undefined) return undefined;
-  if (!record(profile) || Object.keys(profile).some(key => !['redirectUris', 'services'].includes(key))) {
+  if (!record(profile) || Object.keys(profile).some(key => !['redirectUris', 'googleProductionCallbacks', 'services'].includes(key))) {
     throw new Error('Invalid geminiRegistration profile');
   }
-  const { redirectUris, services } = profile;
-  if (!unique(redirectUris) || redirectUris.length > 12 ||
-      redirectUris.some(uri => typeof uri !== 'string' || !callback.test(uri) || new URL(uri).href !== uri)) {
+  const { redirectUris, googleProductionCallbacks = false, services } = profile;
+  if (typeof googleProductionCallbacks !== 'boolean' || (googleProductionCallbacks && Object.hasOwn(profile, 'redirectUris'))) {
+    throw new Error('Set googleProductionCallbacks to true only instead of redirectUris');
+  }
+  if (!googleProductionCallbacks &&
+      (!unique(redirectUris) || redirectUris.length > 12 || !redirectUris.every(validCallback))) {
     throw new Error('Specify unique, exact Google HTTPS callbacks in geminiRegistration.redirectUris');
   }
   if (!unique(services) || services.some(id => !resources.get(id)?.oauth)) {
@@ -31,10 +35,17 @@ export function geminiPolicy(profile, resources) {
   const scopes = targets.map(r => r.scope);
   if (!unique(scopes)) throw new Error('Use distinct service scopes for geminiRegistration');
   // Do not silently carry grants into a changed service policy or issuer.
-  const fingerprint = sha(JSON.stringify([redirectUris, targets.map(r => [
+  const callbacks = googleProductionCallbacks ? 'googleProductionCallbacks' : redirectUris;
+  const fingerprint = sha(JSON.stringify([callbacks, targets.map(r => [
     r.uri, r.scope, r.entry.upstream, r.entry.toolMode, r.entry.tools, r.entry.skills
   ])])).toString('hex');
-  return { redirectUris, scopes, fingerprint };
+  function acceptsCallbacks(uris) {
+    if (!unique(uris)) return false;
+    if (!googleProductionCallbacks) return uris.every(uri => redirectUris.includes(uri));
+    return uris.length === 1 && validCallback(uris[0]) &&
+      uris[0].startsWith('https://oauth-redirect.googleusercontent.com/');
+  }
+  return { acceptsCallbacks, scopes, fingerprint };
 }
 
 function registrationMetadata(body, policy) {
@@ -44,7 +55,7 @@ function registrationMetadata(body, policy) {
     token_endpoint_auth_method = 'client_secret_basic', grant_types = ['authorization_code'],
     response_types = ['code'], scope
   } = body;
-  if (!unique(redirect_uris) || redirect_uris.some(uri => !policy.redirectUris.includes(uri))) {
+  if (!policy.acceptsCallbacks(redirect_uris)) {
     return { error: 'invalid_redirect_uri' };
   }
   if (typeof client_name !== 'string' || !client_name.trim() || client_name.length > 100 ||

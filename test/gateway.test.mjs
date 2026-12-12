@@ -880,6 +880,54 @@ test('Gemini DCR requires owner approval and PKCE before service-scoped tool acc
   assert.equal((await manual.exchange(manualCode)).status, 200);
 });
 
+test('Gemini production bootstrap binds each client to its single callback and requires owner consent', async t => {
+  const f = await fixture(t, { geminiRegistration: { googleProductionCallbacks: true, services: ['library'] } });
+  const alternate = 'https://oauth-redirect.googleusercontent.com/a/another-client';
+  const first = await register(f);
+  assert.equal(first.status, 201);
+  const client = await first.json();
+  assert.deepEqual(client.redirect_uris, [googleCallback]);
+  const second = await register(f, { ...registration, redirect_uris: [alternate] });
+  assert.equal(second.status, 201);
+  const other = await second.json();
+  assert.deepEqual(other.redirect_uris, [alternate]);
+  assert.notEqual(other.client_id, client.client_id);
+  const flow = await authorization(f, 'library', registration.scope, client);
+  const mismatch = await flow.begin({ ...flow.query, redirect_uri: alternate });
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.headers.has('location'), false);
+  assert.equal((await f.mcp('/mcp/library', client.client_secret, 'tools/list')).status, 401);
+  const code = (await flow.complete('allow', text => {
+    assert.match(text, /自動登録.*申告名は未確認/);
+    assert.ok(text.includes(googleCallback) && !text.includes(alternate));
+  })).get('code');
+  const tokens = await (await flow.exchange(code)).json();
+  const check = async path => (await f.mcp('/mcp/' + path, tokens.access_token, 'tools/list')).status;
+  assert.equal(await check('library'), 200);
+  assert.equal(await check('speech'), 401);
+  await f.restart({ geminiRegistration });
+  assert.equal(await check('library'), 401);
+  assert.equal((await register(f, { ...registration, redirect_uris: [alternate] })).status, 400);
+});
+
+test('Gemini production bootstrap excludes test environments and requires one literal production callback', async t => {
+  const f = await fixture(t, { geminiRegistration: { googleProductionCallbacks: true, services: ['library'] } });
+  for (const redirect_uris of [
+    [], [googleCallback, googleCallback + '-other'],
+    ['https://oauth-redirect-sandbox.googleusercontent.com/r/example'],
+    ['https://oauth-redirect-test.googleusercontent.com/a/example'],
+    ['https://client.example.org/r/example'], ['http://oauth-redirect.googleusercontent.com/a/example'],
+    [googleCallback + '/extra'], [googleCallback + '?version=1'], [googleCallback + '#section'], [42]
+  ]) {
+    const response = await register(f, { ...registration, redirect_uris });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.has('location'), false);
+    assert.deepEqual(await response.json(), { error: 'invalid_redirect_uri' });
+  }
+  assert.equal(f.db.prepare('SELECT count(*) AS total FROM gemini_clients').get().total, 0);
+  assert.equal((await register(f)).status, 429);
+});
+
 test('Gemini DCR defaults to client_secret_basic and authorization code only', async t => {
   const f = await fixture(t, { geminiRegistration });
   const response = await register(f, { redirect_uris: [googleCallback] });

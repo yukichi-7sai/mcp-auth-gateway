@@ -90,7 +90,12 @@ MCP_GATEWAY_CONFIG="$HOME/.config/mcp-auth-gateway-production/config.json" npm s
 - **手動登録（既定）**：[カスタムアプリ設定](https://support.google.com/gemini/answer/17209137?hl=en)の詳細設定に事前発行した ID とシークレットを入力します。
 - **動的登録（任意）**：[設定例](examples/gemini-registration.json)の `geminiRegistration` を使うと、登録用の `POST /register` を公開し、認可サーバーのメタデータで案内します。手動登録と併用できます。省略時は登録用 URL はありません。
 
-動的登録の前に、管理者が Google の**実際の戻り先 URL 全体**を確認して設定し、接続を許すサービスを指定します。設定例の `example-client` は架空の値です。Google の案内にあるワイルドカードをそのまま設定することはできません。設定後はクライアント ID とシークレットの手入力を省くための仕組みを使えますが、初回の管理者ログインと許可は必要です。
+動的登録では接続を許すサービスを指定し、戻り先の設定を次のどちらかにします。
+
+- **完全一致（推奨）**：管理者が実際の戻り先 URL 全体を確認できるときは、`redirectUris` に列挙します。設定例の `example-client` は架空の値です。
+- **本番用の初回登録**：個別の URL が事前に分からない場合に限り、`redirectUris` を削除し、代わりに `"googleProductionCallbacks": true` を指定できます。1登録につき、[Google 公式の戻り先](https://developers.google.com/connected-apps/mcp/oauth)の本番ホスト `https://oauth-redirect.googleusercontent.com` の `/r/<ID>` または `/a/<ID>` を1件だけ受け付けます。sandbox・test は対象外です。
+
+初回登録の設定は自動では解除されません。どちらも登録後の戻り先はクライアントごとに完全一致で検証します。登録だけでは権限は得られず、Google からの依頼であることも保証されません。自分が開始した接続の戻り先と権限を確認し、管理者としてログイン・許可してください。完全一致の設定に切り替えて再起動すると、以前の動的登録は失効し、再登録と再認可が必要です。
 
 動的登録はローカルの模擬クライアントで確認しています。Gemini の画面で戻り先を事前に取得できるか、実際の登録要求に含まれる項目、URL の入力だけで接続できるかは未確認です。詳細は[動的登録の条件と制限](docs/design.md#gemini-用の動的登録)を参照してください。
 

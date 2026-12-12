@@ -28,7 +28,7 @@
 | `port` | ローカルの待受ポート。1024〜65535。既定は 18873。公開ポートとは独立 |
 | `services` | サービス ID をキーとするオブジェクト。小文字の英字で始まり、英小文字、数字、ハイフンを使用可能。48文字以内。末尾の `-key` は予約済み |
 | `oauthClients` | 手動登録するクライアントごとの `id`、任意の表示名 `name`、完全な許可 URL の配列 `redirectUris`、許可するサービス ID の配列 `services` |
-| `geminiRegistration` | 任意。動的登録を許す正確なコールバック `redirectUris` と対象 `services`。省略時は無効 |
+| `geminiRegistration` | 任意。対象 `services` と、`redirectUris` または明示的な `googleProductionCallbacks: true`。省略時は無効 |
 
 生成後の設定には `environment`、`origin`、`passwordHash`、`cookieKey`、`jwks`、手動登録した各クライアントの `secret` も含まれます。ローカル用は `http://127.0.0.1:<port>`、本番用は正規化された HTTPS origin を使用します。末尾スラッシュやサブパスは付けません。手動でクライアントを追加する場合、`secret` には安全な乱数を base64url 形式で32〜128文字にした値を用います。
 
@@ -124,9 +124,24 @@ MCP 本文は16 KiB、承認フォームは4 KiB、上流通信は要求ごと�
 2. `services` には OAuth が有効でスコープが互いに異なるサービス ID を列挙します。このプロファイルで登録するクライアントに共通の上限です。別の範囲を割り当てたいクライアントは手動登録します。
 3. 有効化したときだけ、認可サーバーの検出結果に `registration_endpoint` が加わります。公開 origin とポートを維持した `/register` です。動的登録にもサービス別の MCP URL と保護対象メタデータを使います。
 
+### 戻り先を事前に確定できない場合
+
+次のように `redirectUris` の**代わりに** `googleProductionCallbacks` を真偽値 `true` にすると、登録時に限り、本番ホスト `oauth-redirect.googleusercontent.com` で上記の HTTPS・パス・ID 条件を満たす URL を1件だけ受け付けます。sandbox と test は許可しません。両方式の併用や、戻り先の選択を省いたプロファイルでは起動できません。
+
+```json
+{
+  "geminiRegistration": {
+    "googleProductionCallbacks": true,
+    "services": ["library"]
+  }
+}
+```
+
+この設定は特定のアプリに限らず、条件を満たす別の ID でも新規登録を受け付けます。初回成功後も自動停止しません。許可画面の URL は申告された値であり、接続元を証明しません。自分で始めた接続だけを承認してください。戻り先を確認できたら完全一致に変更できます。再起動で既存の動的登録が無効になるため、再登録と再認可が必要です。
+
 ### 登録から利用まで
 
-1. クライアントが `POST /register` に 4 KiB 以内の JSON オブジェクトを送ります。必須の `redirect_uris` は設定済み URL だけからなる重複のない配列です。ほかに受け付けるのは任意の `client_name`、`application_type`（`web`）、`response_types`（`["code"]`）、`grant_types`（`authorization_code` 必須、`refresh_token` 任意）、`token_endpoint_auth_method`（既定 `client_secret_basic` または `client_secret_post`）、`scope` だけです。任意のサービス指定や自己発行の資格情報は受け付けません。
+1. クライアントが `POST /register` に 4 KiB 以内の JSON オブジェクトを送ります。必須の `redirect_uris` は完全一致方式なら設定済み URL だけからなる重複のない配列、本番用の初回登録なら上記の URL 1件の配列です。登録した URL はクライアントごとに完全一致で照合します。ほかに受け付けるのは任意の `client_name`、`application_type`（`web`）、`response_types`（`["code"]`）、`grant_types`（`authorization_code` 必須、`refresh_token` 任意）、`token_endpoint_auth_method`（既定 `client_secret_basic` または `client_secret_post`）、`scope` だけです。任意のサービス指定や自己発行の資格情報は受け付けません。
 2. `scope` を指定するときは、許可されたサービススコープを1つ以上含めます。`openid` と、更新を要求する場合の `offline_access` も指定できます。省略時は設定済みの対象スコープと、更新を要求した場合の `offline_access` が登録されます。登録内容からサービスの権限を増やすことはできません。
 3. 成功時は HTTP 201 で新しい ID、シークレット、発行・失効時刻と登録情報を返します。同じ申告名や URL を再び送っても、別の ID になり、既存のシークレットの再発行や登録の上書きは行いません。**登録だけでは MCP を使えません。**
 4. 認可要求には対象サービス1つのスコープと `resource`、登録した戻り先、PKCE S256 を使います。承認画面では手動登録と自動登録を区別し、申告名、ID、戻り先、対象と権限を表示します。管理者がログインして許可したサービスのみ、コード交換後の専用トークンで利用できます。拒否した場合、認可コードは発行されません。
@@ -145,7 +160,7 @@ MCP 本文は16 KiB、承認フォームは4 KiB、上流通信は要求ごと�
 
 2. 指定された URL の `resource` が MCP の完全な URL と一致し、`authorization_servers` にポートを含む公開 origin が入ります。複数の保護対象を識別するため、パスなしの共通メタデータは提供しません。[RFC 9728 §3.1](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.1)
 3. `/.well-known/oauth-authorization-server` と `/.well-known/openid-configuration` は、同じ issuer、`/auth`、`/token`、`/jwks` の完全な URL と `S256` を案内します。認可エンドポイントのパスはメタデータで取得します。[RFC 8414](https://www.rfc-editor.org/rfc/rfc8414.html)
-4. クライアントは認可要求とトークン交換で同じ `resource` を指定し、401 が示すスコープを要求します。管理者はブラウザでログインし、要求元と対象ツールを確認して許可または拒否します。戻り先は事前登録した完全一致の URI に限ります。[MCP の認可仕様](https://modelcontextprotocol.io/specification/latest/basic/authorization)
+4. クライアントは認可要求とトークン交換で同じ `resource` を指定し、401 が示すスコープを要求します。管理者はブラウザでログインし、要求元と対象ツールを確認して許可または拒否します。戻り先は手動または動的に登録した URI と完全一致するものに限ります。[MCP の認可仕様](https://modelcontextprotocol.io/specification/latest/basic/authorization)
 5. アクセストークンは10分、更新トークンは発行ごとに24時間、承認操作は5分、ログインセッションは1時間、認可は30日です。更新時は新しい更新トークンを保存します。単一管理者のパスワードは scrypt で照合します。状態は設定と同じディレクトリの `oauth.sqlite` に保存します。
 
 ## 公開前の確認
