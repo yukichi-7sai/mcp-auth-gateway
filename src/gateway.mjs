@@ -24,7 +24,7 @@ async function callTool(r, params, forward) {
   if (!tool) return resultError('Tool not allowed');
   const args = tool.argumentsFor(params.arguments ?? {});
   if (!args) return resultError('Invalid tool arguments');
-  if (r.active >= r.limits.maxConcurrent || !r.admit()) return resultError('Busy; try again later');
+  if (r.active >= (r.limits.maxConcurrent ?? Infinity) || !r.admit()) return resultError('Busy; try again later');
   r.active++;
   try {
     const data = await forward(r.entry, tool.upstreamTool, args);
@@ -99,7 +99,8 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
   const metadata = new Map();
   for (const r of resources.values()) {
     const { requestsPerMinute, callsPerMinute, minIntervalMs } = r.limits;
-    r.challenges = perMinute(requestsPerMinute);
+    // Disabling a post-authentication budget never disables the challenge budget.
+    r.challenges = perMinute(requestsPerMinute ?? 240);
     r.requests = perMinute(requestsPerMinute);
     r.admit = perMinute(callsPerMinute, minIntervalMs);
     r.active = 0;

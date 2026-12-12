@@ -27,12 +27,18 @@ export async function readBody(req, limit = MAX_BODY) {
 }
 
 export function perMinute(count, gapMs = 0) {
+  if (count === null && gapMs === 0) return () => true;
+  let last = -Infinity;
   let times = [];
   return () => {
     const now = Date.now();
-    times = times.filter(t => now - t < 60_000);
-    if (times.length >= count || (times.length && now - times.at(-1) < gapMs)) return false;
-    times.push(now);
+    if (gapMs > 0 && now - last < gapMs) return false;
+    if (count !== null) {
+      times = times.filter(t => now - t < 60_000);
+      if (times.length >= count) return false;
+      times.push(now);
+    }
+    last = now;
     return true;
   };
 }

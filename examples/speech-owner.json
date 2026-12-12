@@ -1,0 +1,37 @@
+{
+  "services": {
+    "speech": {
+      "label": "読み上げ",
+      "upstream": "http://127.0.0.1:18874/mcp",
+      "scope": "speech:send",
+      "auth": ["oauth"],
+      "limits": { "requestsPerMinute": null, "callsPerMinute": null, "minIntervalMs": 0, "maxConcurrent": null },
+      "tools": {
+        "appdock_speech_speak": {
+          "description": "Submit text for speech playback. Optionally select a connection by name. Acknowledgment does not confirm playback.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "text": { "type": "string", "pattern": "\\S", "minLength": 1 },
+              "connectionName": { "type": "string", "pattern": "\\S", "minLength": 1 }
+            },
+            "required": ["text"],
+            "additionalProperties": false
+          },
+          "successResult": {
+            "structuredContent": { "accepted": true },
+            "content": [{ "type": "text", "text": "Accepted by relay; playback is not confirmed." }]
+          }
+        }
+      }
+    }
+  },
+  "oauthClients": [
+    {
+      "id": "example-client",
+      "name": "Example client",
+      "redirectUris": ["https://client.example.org/callback"],
+      "services": ["speech"]
+    }
+  ]
+}

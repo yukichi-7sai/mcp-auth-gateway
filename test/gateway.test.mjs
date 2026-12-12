@@ -10,10 +10,11 @@ import { createMcpHandler, Server } from '@modelcontextprotocol/server';
 import { buildGateway } from '../src/gateway.mjs';
 import { localConfig } from '../scripts/setup.mjs';
 import sample from '../examples/gateway.json' with { type: 'json' };
+import owner from '../examples/speech-owner.json' with { type: 'json' };
 
 const { jwks } = localConfig().config;
 
-async function fixture(t,{forward,upstream,libraryUpstream}={}){
+async function fixture(t,{forward,upstream,libraryUpstream,speech}={}){
   const reserve=createServer();
   reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
   const port=reserve.address().port;
@@ -26,7 +27,7 @@ async function fixture(t,{forward,upstream,libraryUpstream}={}){
     origin,jwks,cookieKey:randomBytes(32).toString('hex'),passwordHash:salt.toString('hex')+':'+scryptSync(password,salt,64).toString('hex'),
     services:{
       library: { ...sample.services.library, upstream: libraryUpstream ?? sample.services.library.upstream },
-      speech:{upstream:upstream??'http://127.0.0.1:18765/mcp',connectionName:'test-target',tools:['appdock_speech_speak'],apiKeyHashes:{test:createHash('sha256').update(key).digest('hex')}},
+      speech:speech??{upstream:upstream??'http://127.0.0.1:18765/mcp',connectionName:'test-target',tools:['appdock_speech_speak'],apiKeyHashes:{test:createHash('sha256').update(key).digest('hex')}},
       'game-achievements':{upstream:'http://127.0.0.1:18766/mcp',tools:['steam_summary']}
     },
     oauthClients:[{id:'dev-client',secret,redirectUris:['http://127.0.0.1:40899/callback'],services:['speech', 'library']}]
@@ -49,13 +50,15 @@ test('fixed key is service-specific and only allowed tools and args are forwarde
   assert.equal((await fetch(origin+'/not-published')).status,404);
   const listed=await (await mcp(path,key,'tools/list')).json();
   assert.deepEqual(listed.result.tools.map(x=>x.name),['appdock_speech_speak']);
-  for(const [name,args] of [['steam_summary',{}],['appdock_speech_speak',{text:'ok',connectionName:'other'}],['appdock_speech_speak',{text:'x'.repeat(401)}]]){
+  assert.equal(Object.hasOwn(listed.result.tools[0].inputSchema.properties, 'connectionName'), false);
+  for(const [name,args] of [['steam_summary',{}],['appdock_speech_speak',{text:'ok',connectionName:'other'}],['appdock_speech_speak',{text:' '}]]){
     const r=await (await mcp(path,key,'tools/call',{name,arguments:args})).json();
     assert.equal(r.result.isError,true);
   }
-  const r=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'test'}})).json();
+  const text = '長'.repeat(401);
+  const r=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text}})).json();
   assert.equal(r.result.structuredContent.accepted,true);
-  assert.deepEqual(seen,[{name:'appdock_speech_speak',args:{text:'test',connectionName:'test-target'}}]);
+  assert.deepEqual(seen,[{name:'appdock_speech_speak',args:{text,connectionName:'test-target'}}]);
   const busy=await (await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'second'}})).json();
   assert.equal(busy.result.isError,true);
   assert.equal((await mcp(path,key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'x'.repeat(18000)}})).status,413);
@@ -205,6 +208,103 @@ test('a config-only tool gets an independent audience, a validated public schema
   }
   assert.equal((await call({ title: 'MCP', limit: 2 })).content[0].text, 'test result');
   assert.deepEqual(f.seen, [{ name: 'catalog_search', args: { title: 'MCP', limit: 2, collection: 'public' } }]);
+});
+
+async function speechFixture(t, { speech = owner.services.speech, forward } = {}) {
+  const f = await fixture(t, { speech, forward });
+  const flow = await authorization(f);
+  const { access_token } = await (await flow.exchange((await flow.complete()).get('code'))).json();
+  assert.ok(access_token);
+  const request = async (method, params) => {
+    const response = await f.mcp('/mcp/speech', access_token, method, params);
+    assert.equal(response.status, 200);
+    return (await response.json()).result;
+  };
+  const call = args => request('tools/call', { name: 'appdock_speech_speak', arguments: args });
+  return { ...f, call, list: () => request('tools/list') };
+}
+
+test('owner speech accepts long text and optional destinations without enlarging the allowed input shape', async t => {
+  const f = await speechFixture(t);
+  assert.equal((await f.mcp('/mcp/speech-key', f.key, 'tools/list')).status, 404);
+  const { tools: [{ inputSchema }] } = await f.list();
+  assert.deepEqual(inputSchema.required, ['text']);
+  assert.equal(inputSchema.properties.connectionName.type, 'string');
+  assert.equal(inputSchema.properties.text.maxLength, undefined);
+  for (const args of [{}, { text: ' ' }, { text: 'ok', connectionName: '' }, { text: 'ok', connectionName: 2 },
+    { text: 'ok', connectionName: '  ' }, { text: 'ok', extra: true }]) {
+    assert.equal((await f.call(args)).isError, true);
+  }
+  const first = { text: '長文'.repeat(500), connectionName: 'room-a' };
+  const second = { text: 'second' };
+  assert.equal((await f.call(first)).structuredContent.accepted, true);
+  assert.equal((await f.call(second)).structuredContent.accepted, true);
+  assert.deepEqual(f.seen.map(x => x.args), [first, second]);
+});
+
+test('owner speech forwards independent calls in parallel and permits immediate reuse', { timeout: 5000 }, async t => {
+  const seen = [];
+  const allStarted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = await speechFixture(t, { forward: async (_entry, _tool, args) => {
+    seen.push(args.connectionName);
+    if (seen.length === 3) allStarted.resolve(true);
+    await release.promise;
+    return { content: [] };
+  } });
+  const targets = ['room-a', 'room-b', 'room-c'];
+  const pending = targets.map(connectionName => f.call({ text: 'test', connectionName }));
+  try {
+    // All three must be forwarded before any of their responses is available.
+    assert.equal(await Promise.race([allStarted.promise, ...pending]), true);
+  } finally {
+    release.resolve();
+  }
+  for (const reply of await Promise.all(pending)) assert.equal(reply.structuredContent.accepted, true);
+  assert.deepEqual(seen.sort(), targets);
+  for (let i = 0; i < 31; i++) assert.equal((await f.call({ text: 'test' })).structuredContent.accepted, true);
+});
+
+test('an omitted legacy destination allows caller selection but keeps the public rate policy', async t => {
+  const speech = { upstream: owner.services.speech.upstream, tools: ['appdock_speech_speak'] };
+  const f = await speechFixture(t, { speech });
+  assert.equal((await f.list()).tools[0].inputSchema.properties.connectionName.type, 'string');
+  const args = { text: 'ok', connectionName: 'room-b' };
+  assert.equal((await f.call(args)).structuredContent.accepted, true);
+  assert.deepEqual(f.seen[0].args, args);
+  assert.equal((await f.call(args)).isError, true);
+});
+
+for (const override of [{ callsPerMinute: 1 }, { minIntervalMs: 10000 }]) {
+  test('an explicit speech limit still applies: ' + Object.keys(override)[0], async t => {
+    const speech = structuredClone(owner.services.speech);
+    Object.assign(speech.limits, override);
+    const f = await speechFixture(t, { speech });
+    assert.equal((await f.call({ text: 'first' })).structuredContent.accepted, true);
+    assert.equal((await f.call({ text: 'second' })).isError, true);
+    assert.equal(f.seen.length, 1);
+  });
+}
+
+test('an explicit concurrency limit applies only while a call is in flight', { timeout: 5000 }, async t => {
+  const speech = structuredClone(owner.services.speech);
+  speech.limits.maxConcurrent = 1;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = await speechFixture(t, { speech, forward: async () => {
+    started.resolve();
+    await release.promise;
+    return { content: [] };
+  } });
+  const first = f.call({ text: 'first' });
+  try {
+    await started.promise;
+    assert.equal((await f.call({ text: 'second' })).isError, true);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await first).structuredContent.accepted, true);
+  assert.equal((await f.call({ text: 'third' })).structuredContent.accepted, true);
 });
 
 test('startup rejects non-local upstreams and unknown tools',()=>{

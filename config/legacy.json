@@ -10,7 +10,10 @@
         "description": "Submit text for speech playback. Acknowledgment does not confirm playback.",
         "inputSchema": {
           "type": "object",
-          "properties": { "text": { "type": "string", "minLength": 1, "maxLength": 400, "pattern": "\\S" } },
+          "properties": {
+            "text": { "type": "string", "pattern": "\\S", "minLength": 1 },
+            "connectionName": { "type": "string", "pattern": "\\S", "minLength": 1 }
+          },
           "required": ["text"],
           "additionalProperties": false
         },

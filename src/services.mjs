@@ -31,14 +31,19 @@ function expandLegacy(id, entry) {
   checkFields(entry, ['upstream', 'tools', 'apiKeyHashes', ...(template.fixedFields ?? [])], id);
   const fixedArguments = {};
   for (const field of template.fixedFields ?? []) {
-    if (!nonempty(entry[field])) throw new Error('Missing fixed argument: ' + field);
+    if (!Object.hasOwn(entry, field)) continue;
+    if (!nonempty(entry[field])) throw new Error('Invalid fixed argument: ' + field);
     fixedArguments[field] = entry[field];
   }
   const auth = template.auth.filter(method => method !== 'apiKey' || Object.keys(entry.apiKeyHashes ?? {}).length);
   return {
     upstream: entry.upstream, apiKeyHashes: entry.apiKeyHashes, auth,
     scope: template.scope, label: template.label, limits: template.limits,
-    tools: Object.fromEntries(names.map(name => [name, { ...template.tools[name], fixedArguments }]))
+    tools: Object.fromEntries(names.map(name => {
+      const tool = structuredClone(template.tools[name]);
+      for (const field of Object.keys(fixedArguments)) delete tool.inputSchema.properties[field];
+      return [name, { ...tool, fixedArguments }];
+    }))
   };
 }
 
@@ -82,6 +87,7 @@ function readLimits(limits = {}) {
   checkFields(limits, Object.keys(defaultLimits), 'limits');
   const result = { ...defaultLimits, ...limits };
   for (const [key, value] of Object.entries(result)) {
+    if (value === null && key !== 'minIntervalMs') continue;
     if (!Number.isSafeInteger(value) || value < (key === 'minIntervalMs' ? 0 : 1)) {
       throw new Error('Invalid limit: ' + key);
     }

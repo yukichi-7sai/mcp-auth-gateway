@@ -104,6 +104,18 @@ test('authentication failures, authenticated requests and discovery have indepen
   assert.equal((await call('/.well-known/oauth-authorization-server')).status, 200);
 });
 
+test('unbounded authenticated requests still leave a separate 240/min challenge budget', async t => {
+  const config = structuredClone(local.config);
+  config.services.speech.limits.requestsPerMinute = null;
+  const call = await fixture(t, config);
+  const path = '/mcp/speech-key';
+  const good = { key: local.bootstrap.localTestApiKey, method: 'POST' };
+  for (let i = 0; i <= 240; i++) {
+    assert.equal((await call(path)).status, i < 240 ? 401 : 429);
+    assert.equal((await call(path, good)).status, 200);
+  }
+});
+
 test('API key access is explicit and cannot silently enable OAuth-only tools', async t => {
   const config = structuredClone(local.config);
   config.services.speech.auth = ['apiKey'];
@@ -124,7 +136,13 @@ test('ambiguous service routes and unsafe or incomplete tool configs fail at sta
   const build = (s, name = 'library') => buildGateway({ ...local.config, services: { [name]: s } });
   assert.throws(() => build(service, 'library-key'), /Invalid service/);
   assert.throws(() => build({ ...service, upstream: 'http://127.0.0.1:18873/mcp' }), /loopback/);
-  assert.throws(() => build({ ...service, limits: { callsPerMinute: 0 } }), /limit/);
+  for (const limits of [null, { callsPerMinute: 0 }, { maxConcurrent: 0 }, { minIntervalMs: null }, { requestsPerMinute: -1 }]) {
+    assert.throws(() => build({ ...service, limits }), /limit/);
+  }
+  for (const connectionName of [null, ' ', 123]) {
+    const speech = { upstream: service.upstream, connectionName, tools: ['appdock_speech_speak'] };
+    assert.throws(() => build(speech, 'speech'), /Invalid fixed argument/);
+  }
   assert.throws(() => build({ ...service, tools: {} }), /allowlist/);
   const tool = service.tools.find_books;
   const change = values => build({ ...service, tools: { search: { ...tool, ...values } } });
