@@ -15,6 +15,8 @@ MCP client → HTTPS reverse proxy → 127.0.0.1:18873 → local MCP servers
 
 クライアント側はステートレスな Streamable HTTP の POST、上流側は `http://127.0.0.1:<port>/<path>` の Streamable HTTP に対応します。公開範囲は `tools/list` と `tools/call` が中心です。stdio、外部ホスト、上流専用の認証ヘッダー、リソース・プロンプトの中継、上流ツールの自動公開には対応していません。
 
+MCP TypeScript SDK v2 を使用します。2026-07-28 では `initialize` やセッション ID は不要です。従来の `initialize` を使うクライアントも同じ URL で利用できます。上流はクライアント側とは独立に新旧の仕様を判定します。[通信方式と互換性](docs/design.md#通信方式と互換性)を参照してください。
+
 ## 動作確認
 
 Node.js 24 以降と npm を使用します。常駐実行にはファイル権限を検査できる macOS または Linux を想定しています。
@@ -24,7 +26,7 @@ npm ci --ignore-scripts
 npm test
 ```
 
-テストはループバック上のモックと一時的な認証情報を使用します。実サーバーや公開 URL は不要です。
+テストはループバック上のモックと一時的な認証情報を使用します。実サーバーや公開 URL は不要です。新旧の MCP 通信、認証と入力制限、旧仕様の上流セッション終了、リダイレクト・再送の抑止を確認します。
 
 ## 設定だけで MCP を追加する
 

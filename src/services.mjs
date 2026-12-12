@@ -1,6 +1,6 @@
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import { CallToolResultSchema, ToolAnnotationsSchema } from '@modelcontextprotocol/sdk/types.js';
+import { specTypeSchemas } from '@modelcontextprotocol/server';
 import legacy from '../config/legacy.json' with { type: 'json' };
 
 export const idRE = /^[a-z][a-z0-9-]{0,47}$/;
@@ -64,8 +64,8 @@ function compileTool(name, tool, ajv) {
   }
   const validate = ajv.compile(inputSchema);
   const published = { name, description, inputSchema };
-  if (tool.annotations !== undefined) published.annotations = ToolAnnotationsSchema.parse(tool.annotations);
-  const successResult = tool.successResult === undefined ? undefined : CallToolResultSchema.parse(tool.successResult);
+  if (tool.annotations !== undefined) published.annotations = specTypeSchemas.ToolAnnotations.parse(tool.annotations);
+  const successResult = tool.successResult === undefined ? undefined : specTypeSchemas.CallToolResult.parse(tool.successResult);
   if (successResult?.isError) throw new Error('successResult cannot be an error');
   return {
     published, upstreamTool, successResult,

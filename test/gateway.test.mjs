@@ -4,11 +4,9 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
+import { createMcpHandler, Server } from '@modelcontextprotocol/server';
 import { buildGateway } from '../src/gateway.mjs';
 import { localConfig } from '../scripts/setup.mjs';
 import sample from '../examples/gateway.json' with { type: 'json' };
@@ -216,27 +214,42 @@ test('startup rejects non-local upstreams and unknown tools',()=>{
   assert.throws(()=>build('http://127.0.0.1:18765/mcp',['unknown']),/allowlist/);
 });
 
-async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false } = {}) {
-  const seen = [], deletes = [], closed = [];
+async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false, modern = false, reply } = {}) {
+  const seen = [], deletes = [], closed = [], requests = [];
   const sessionId = stateful ? randomBytes(16).toString('hex') : undefined;
   let session;
-  async function connect() {
+  function makeServer() {
     const mcp = new Server({ name: 'mock-relay', version: '1.0.0' }, { capabilities: { tools: {} } });
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: stateful ? () => sessionId : undefined,
-      enableJsonResponse: true,
-      onsessionclosed: id => { closed.push(id); }
-    });
-    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    mcp.setRequestHandler('tools/call', async ({ params }) => {
       seen.push(params);
       if (toolTimeout) return new Promise(() => {});
       return { structuredContent: { accepted: true }, content: [{ type: 'text', text: 'mock result' }] };
+    });
+    return mcp;
+  }
+  const modernHandler = modern ? createMcpHandler(makeServer, { legacy: 'reject' }) : undefined;
+  const serveModern = modernHandler && toNodeHandler(modernHandler);
+  async function connect() {
+    const mcp = makeServer();
+    const transport = new NodeStreamableHTTPServerTransport({
+      sessionIdGenerator: stateful ? () => sessionId : undefined,
+      enableJsonResponse: true,
+      onsessionclosed: id => { closed.push(id); }
     });
     await mcp.connect(transport);
     return { mcp, transport };
   }
   if (stateful) session = await connect();
   const mock = createServer((req, res) => void (async () => {
+    let body;
+    if (req.method === 'POST') {
+      let text = '';
+      for await (const part of req.setEncoding('utf8')) text += part;
+      body = JSON.parse(text);
+    }
+    requests.push({ method: body?.method ?? req.method, path: req.url, headers: req.headers, body });
+    if (reply && body?.method === 'tools/call' && req.url === '/mcp') return reply(res, body.id);
+    if (serveModern) return serveModern(req, res, body);
     if (req.method === 'DELETE') {
       deletes.push(req.headers['mcp-session-id']);
       if (cleanup === 'unsupported') { res.writeHead(405).end(); return; }
@@ -244,27 +257,30 @@ async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false 
     }
     const { mcp, transport } = session ?? await connect();
     if (!session) res.once('close', () => void mcp.close());
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, body);
   })().catch(() => { res.statusCode = 500; res.end(); }));
   mock.listen(0, '127.0.0.1'); await once(mock, 'listening');
   t.after(async () => {
+    await modernHandler?.close();
     await session?.mcp.close();
     await new Promise(resolve => {
       mock.close(resolve);
       mock.closeAllConnections();
     });
   });
-  return { seen, deletes, closed, sessionId, url: 'http://127.0.0.1:' + mock.address().port };
+  return { requests, seen, deletes, closed, sessionId, url: 'http://127.0.0.1:' + mock.address().port };
 }
 
 test('end-to-end gateway forwards speech to a separate mock MCP HTTP server',async t=>{
-  const { seen, deletes, url } = await mockUpstream(t);
+  const { seen, deletes, requests, url } = await mockUpstream(t);
   const f = await fixture(t, { upstream: url + '/mcp' });
   const r=await f.mcp('/mcp/speech-key',f.key,'tools/call',{name:'appdock_speech_speak',arguments:{text:'fixture message'}});
   const result=await r.json();
   assert.equal(result.result.structuredContent?.accepted,true,JSON.stringify(result));
   assert.deepEqual(seen,[{name:'appdock_speech_speak',arguments:{text:'fixture message',connectionName:'test-target'}}]);
   assert.deepEqual(deletes, [], 'stateless upstreams receive no session cleanup request');
+  assert.deepEqual(requests.filter(x => x.body).map(x => x.method),
+    ['server/discover', 'initialize', 'notifications/initialized', 'tools/call']);
 });
 
 for (const cleanup of [undefined, 'unsupported', 'timeout']) {
@@ -316,3 +332,119 @@ test('MCP SDK can initialize and call a new configured tool over HTTP through th
     await client.close();
   }
 });
+
+const modernVersion = '2026-07-28';
+const versionKey = 'io.modelcontextprotocol/protocolVersion';
+const capabilitiesKey = 'io.modelcontextprotocol/clientCapabilities';
+const clientInfoKey = 'io.modelcontextprotocol/clientInfo';
+const serverInfoKey = 'io.modelcontextprotocol/serverInfo';
+
+function modernPost(f, method, params = {}, overrides = {}) {
+  return fetch(f.origin + '/mcp/speech-key', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + f.key, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': modernVersion, 'Mcp-Method': method,
+      ...(params.name ? { 'Mcp-Name': params.name } : {}), ...overrides
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method, params: {
+      ...params, _meta: { [versionKey]: modernVersion, [capabilitiesKey]: {},
+        [clientInfoKey]: { name: 'fixture-client', version: '1.0.0' } }
+    } })
+  });
+}
+
+test('modern requests need no initialize; the same key, policy and body limits still apply', async t => {
+  const f = await fixture(t);
+  const name = 'appdock_speech_speak';
+  const args = { name, arguments: { text: 'test' } };
+  assert.equal((await modernPost(f, 'server/discover', {}, { Authorization: 'Bearer wrong' })).status, 401);
+  const list = await modernPost(f, 'tools/list');
+  assert.equal(list.status, 200);
+  assert.equal(list.headers.has('mcp-session-id'), false);
+  const listed = (await list.json()).result;
+  assert.deepEqual(listed.tools.map(t => t.name), [name]);
+  assert.equal(listed._meta[serverInfoKey].name, 'mcp-auth-gateway-speech');
+  assert.equal((await modernPost(f, 'tools/call', args, { 'Mcp-Name': 'other' })).status, 400);
+  assert.equal((await modernPost(f, 'tools/call', { name, arguments: { text: 'x'.repeat(18000) } })).status, 413);
+  for (const invalid of [{ ...args, name: 'other' }, { name, arguments: { text: 'test', connectionName: 'other' } }]) {
+    assert.equal((await (await modernPost(f, 'tools/call', invalid)).json()).result.isError, true);
+  }
+  assert.deepEqual(f.seen, []);
+  const result = await (await modernPost(f, 'tools/call', args)).json();
+  assert.equal(result.result.structuredContent.accepted, true);
+  assert.deepEqual(f.seen, [{ name, args: { text: 'test', connectionName: 'test-target' } }]);
+  assert.equal((await (await modernPost(f, 'tools/call', args)).json()).result.isError, true);
+});
+
+test('pinned modern OAuth client reaches a modern upstream with a fresh envelope and no session', async t => {
+  const { requests, seen, url } = await mockUpstream(t, { modern: true });
+  const f = await fixture(t, { libraryUpstream: url + '/catalog' });
+  const flow = await authorization(f, 'library', 'library:read');
+  const token = await flow.exchange((await flow.complete()).get('code'));
+  const { access_token } = await token.json();
+  assert.ok(access_token);
+  const client = new Client({ name: 'fixture-client', version: '1.0.0' }, {
+    versionNegotiation: { mode: { pin: modernVersion } }
+  });
+  const transport = new StreamableHTTPClientTransport(new URL(flow.resource), {
+    requestInit: { headers: { Authorization: 'Bearer ' + access_token, Cookie: 'fixture=local' } }
+  });
+  try {
+    await client.connect(transport);
+    assert.equal(client.getProtocolEra(), 'modern');
+    assert.equal(transport.sessionId, undefined);
+    assert.deepEqual((await client.listTools()).tools.map(t => t.name), ['find_books']);
+    assert.deepEqual(requests, [], 'listing exposes only the configured tools, without contacting the upstream');
+    const reply = await client.callTool({ name: 'find_books', arguments: { title: 'MCP' } });
+    assert.equal(reply.content[0].text, 'mock result');
+    assert.equal(reply._meta[serverInfoKey].name, 'mcp-auth-gateway-library');
+    assert.equal(transport.sessionId, undefined);
+  } finally {
+    await client.close();
+  }
+  assert.deepEqual(requests.map(x => x.method), ['server/discover', 'tools/call']);
+  for (const { method, headers, body, path } of requests) {
+    assert.equal(path, '/catalog');
+    assert.equal(headers['mcp-method'], method);
+    assert.equal(headers['mcp-protocol-version'], modernVersion);
+    assert.equal(body.params._meta[versionKey], modernVersion);
+    assert.equal(body.params._meta[clientInfoKey].name, 'mcp-auth-gateway');
+    assert.ok(body.params._meta[capabilitiesKey]);
+    for (const field of ['mcp-session-id', 'authorization', 'cookie']) assert.equal(headers[field], undefined);
+  }
+  assert.equal(requests[1].headers['mcp-name'], 'catalog_search');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].name, 'catalog_search');
+  assert.deepEqual(seen[0].arguments, { title: 'MCP', collection: 'public' });
+});
+
+test('modern tools/call interoperates with a legacy session and terminates it exactly once', async t => {
+  const { requests, seen, closed, deletes, sessionId, url } = await mockUpstream(t, { stateful: true });
+  const f = await fixture(t, { upstream: url + '/mcp' });
+  const response = await modernPost(f, 'tools/call', { name: 'appdock_speech_speak', arguments: { text: 'test' } });
+  assert.equal(response.headers.has('mcp-session-id'), false);
+  assert.equal((await response.json()).result.structuredContent.accepted, true);
+  assert.equal(seen.length, 1);
+  assert.equal(requests.find(x => x.method === 'tools/call').headers['mcp-session-id'], sessionId);
+  assert.deepEqual(closed, [sessionId]);
+  assert.deepEqual(deletes, [sessionId]);
+});
+
+for (const [label, reply] of [
+  ['same-origin redirect', res => res.writeHead(307, { Location: '/moved' }).end()],
+  ['MCP header mismatch', (res, id) => res.writeHead(400, { 'Content-Type': 'application/json' }).end(
+    JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32020, message: 'Header mismatch' } }))],
+  ['input_required', (res, id) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+    JSON.stringify({ jsonrpc: '2.0', id, result: { resultType: 'input_required', requestState: 'step-2' } }))]
+]) {
+  test('modern upstream receives no automatic replay after ' + label, async t => {
+    const { requests, seen, url } = await mockUpstream(t, { modern: true, reply });
+    const f = await fixture(t, { upstream: url + '/mcp' });
+    const response = await f.mcp('/mcp/speech-key', f.key, 'tools/call',
+      { name: 'appdock_speech_speak', arguments: { text: 'test' } });
+    assert.equal((await response.json()).result.isError, true);
+    assert.deepEqual(requests.map(x => [x.path, x.method]), [['/mcp', 'server/discover'], ['/mcp', 'tools/call']]);
+    assert.deepEqual(seen, []);
+  });
+}

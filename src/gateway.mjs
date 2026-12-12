@@ -1,9 +1,7 @@
 import { createServer } from 'node:http';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Client, SERVER_INFO_META_KEY, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { toNodeHandler } from '@modelcontextprotocol/node';
+import { createMcpHandler, isLegacyRequest, Server, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 import { MAX_BODY, checkRate, fail, perMinute, readBody, same, send, sha } from './http.mjs';
 import { buildOAuth } from './oauth.mjs';
 import { gatewayOrigin, readServices } from './services.mjs';
@@ -39,7 +37,38 @@ async function callTool(r, params, forward) {
   }
 }
 
-async function serveMcp(req, res, { r, key }, oauth, forward) {
+function toolEndpoint(r, forward) {
+  // Share the policy, not protocol or caller state, across requests.
+  function makeServer() {
+    const mcp = new Server({ name: 'mcp-auth-gateway-' + r.id, version: '0.1.0' }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler('tools/list', async () => ({ tools: [...r.tools.values()].map(tool => tool.published) }));
+    mcp.setRequestHandler('tools/call', ({ params }) => callTool(r, params, forward));
+    return mcp;
+  }
+
+  const modern = createMcpHandler(makeServer, { legacy: 'reject', maxSubscriptions: 0 });
+  const serve = toNodeHandler({
+    async fetch(request, options) {
+      if (!await isLegacyRequest(request, options.parsedBody)) return modern.fetch(request, options);
+
+      // The SDK's default legacy fallback streams SSE. Preserve single JSON
+      // replies on this endpoint, including for the older protocol revisions.
+      const mcp = makeServer();
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: undefined, enableJsonResponse: true
+      });
+      try {
+        await mcp.connect(transport);
+        return await transport.handleRequest(request, options);
+      } finally {
+        await mcp.close().catch(() => {});
+      }
+    }
+  });
+  return { serve, close: modern.close };
+}
+
+async function serveMcp(req, res, { r, key }, oauth) {
   const raw = req.headers.authorization?.match(/^Bearer ([A-Za-z0-9_.~+/=-]{1,1024})$/i)?.[1];
   if (!raw) return challenge(req, res, r, key, 401, false);
   if (key) {
@@ -59,13 +88,7 @@ async function serveMcp(req, res, { r, key }, oauth, forward) {
   try { data = JSON.parse(body); } catch { fail(400, 'Invalid JSON'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) fail(400, 'Expected a single JSON-RPC message');
 
-  const mcp = new Server({ name: 'mcp-auth-gateway-' + r.id, version: '0.1.0' }, { capabilities: { tools: {} } });
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-  mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...r.tools.values()].map(tool => tool.published) }));
-  mcp.setRequestHandler(CallToolRequestSchema, ({ params }) => callTool(r, params, forward));
-  res.once('close', () => void mcp.close().catch(() => {}));
-  await mcp.connect(transport);
-  await transport.handleRequest(req, res, data);
+  await r.endpoint.serve(req, res, data);
 }
 
 export function buildGateway(config, { forward = mcpForward, db } = {}) {
@@ -80,6 +103,7 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
     r.requests = perMinute(requestsPerMinute);
     r.admit = perMinute(callsPerMinute, minIntervalMs);
     r.active = 0;
+    r.endpoint = toolEndpoint(r, forward);
     if (r.oauth) {
       r.metadata = origin.origin + resourcePrefix + r.path;
       routes.set(r.path, { r, key: false });
@@ -113,7 +137,7 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
     req.headers['x-forwarded-proto'] = origin.protocol.slice(0, -1);
 
     const route = routes.get(path);
-    if (route) return serveMcp(req, res, route, oauth, forward);
+    if (route) return serveMcp(req, res, route, oauth);
     if (!metadata.size) {
       checkRate(other);
       fail(404, 'Not found');
@@ -139,7 +163,7 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
     return oauth.callback(req, res);
   }
 
-  return createServer(options, (req, res) => {
+  const server = createServer(options, (req, res) => {
     handle(req, res).catch(error => {
       if (res.headersSent) return res.end();
       req.resume();
@@ -147,13 +171,21 @@ export function buildGateway(config, { forward = mcpForward, db } = {}) {
       send(res, error.status ?? 500, { error: error.status && error.status < 500 ? error.message : 'Request failed' });
     });
   });
+  server.once('close', () => {
+    for (const r of resources.values()) void r.endpoint.close();
+  });
+  return server;
 }
 
 async function mcpForward(entry, name, args) {
-  const client = new Client({ name: 'mcp-auth-gateway', version: '0.1.0' });
+  const client = new Client({ name: 'mcp-auth-gateway', version: '0.1.0' }, {
+    versionNegotiation: { mode: 'auto' },
+    inputRequired: { autoFulfill: false }
+  });
   const signal = AbortSignal.timeout(5000);
   let cleanupSignal;
   const transport = new StreamableHTTPClientTransport(new URL(entry.upstream), {
+    requestInit: { redirect: 'error' },
     fetch: (url, options) => {
       const deadline = options?.method === 'DELETE' && cleanupSignal ? cleanupSignal : signal;
       return fetch(url, {
@@ -164,7 +196,13 @@ async function mcpForward(entry, name, args) {
   });
   try {
     await client.connect(transport, { signal, timeout: 5000 });
-    return await client.callTool({ name, arguments: args }, undefined, { signal, timeout: 5000 });
+    // Use the SDK's schema-checked one-shot method. callTool() can refresh
+    // tools/list and replay a call on a modern header mismatch.
+    const result = await client.request({ method: 'tools/call', params: { name, arguments: args } }, { signal, timeout: 5000 });
+    // A 2026 result can carry its original server identity. The SDK stamps
+    // this gateway's identity only when the field is absent.
+    if (result._meta) delete result._meta[SERVER_INFO_META_KEY];
+    return result;
   } finally {
     if (transport.sessionId) {
       // The call may already have exhausted its deadline. Allow a bounded
