@@ -32,7 +32,9 @@ function policyFor(key, platform, serviceIds, resources, callbacks, acceptsCallb
   // Keep the existing Gemini fingerprint byte for byte. Callback sets for the
   // platforms are disjoint; changes only invalidate the affected profile.
   const fingerprint = sha(JSON.stringify([callbacks, targets.map(r => [
-    r.uri, r.scope, r.entry.upstream, r.entry.toolMode, r.entry.tools, r.entry.skills
+    r.uri, r.scope, r.entry.upstream, r.entry.toolMode, r.entry.tools, r.entry.skills,
+    // Bind consent to the file path while allowing in-place token rotation.
+    ...(r.entry.upstreamBearerTokenFile === undefined ? [] : [r.entry.upstreamBearerTokenFile])
   ])])).toString('hex');
   return { platform, services, acceptsCallbacks, scopes, fingerprint };
 }

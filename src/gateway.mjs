@@ -32,7 +32,8 @@ async function callTool(r, params, forward) {
   if (r.active >= (r.limits.maxConcurrent ?? Infinity) || !r.admit()) return resultError('Busy; try again later');
   r.active++;
   try {
-    const data = await forward(r.entry, tool?.upstreamTool ?? params.name, args);
+    const name = tool?.upstreamTool ?? params.name;
+    const data = forward ? await forward(r.entry, name, args) : await mcpForward(r, name, args);
     if (data.isError) return resultError('Upstream rejected the request');
     return tool?.successResult ?? data;
   } catch {
@@ -117,7 +118,7 @@ async function serveMcp(req, res, { r, key }, oauth) {
   await r.endpoint.serve(req, res, data);
 }
 
-export function buildGateway(config, { forward = mcpForward, db } = {}) {
+export function buildGateway(config, { forward, db } = {}) {
   const { origin, local } = gatewayOrigin(config);
   const resources = readServices(config, origin, local);
   const oauth = buildOAuth(config, { db, resources, origin, local });

@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { mkdtempSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync
+} from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -160,6 +162,63 @@ test('ambiguous service routes and unsafe or incomplete tool configs fail at sta
   assert.throws(() => change({ fixedArguments: { title: 'test' } }), /Fixed/);
   assert.throws(() => change({ inputSchema: { type: 'object', properties: {} } }), /closed/);
   assert.throws(() => change({ upstreamURL: 'unused' }), /unknown settings/);
+});
+
+test('upstream Bearer configuration rejects inline, malformed or unprotected secrets before startup', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-bearer-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const path = join(dir, 'private-token');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const build = changes => buildGateway({ ...local.config, services: {
+    speech: { ...local.config.services.speech, ...changes }
+  } }, { db });
+  assert.throws(() => build({ upstreamBearerToken: 'inline' }), /unknown settings/);
+  const reject = upstreamBearerTokenFile => assert.throws(() => build({ upstreamBearerTokenFile }), error => {
+    assert.match(error.message, /upstreamBearerTokenFile for speech/);
+    assert.ok(!error.message.includes(dir) && !error.message.includes('secret-value'));
+    return true;
+  });
+  for (const value of [null, false, {}, '', 'secret-value', './relative', '~/token', dir, path]) reject(value);
+  for (const text of ['', '\n', 'Bearer secret-value', 'secret-value ', 'secret-value\r\nX-Test: 1', 'abc\n\n',
+    'abc=def', '===', 'a'.repeat(8193)]) {
+    writeFileSync(path, text, { mode: 0o600 });
+    reject(path);
+  }
+  writeFileSync(path, 'secret-value\r\n');
+  const link = join(dir, 'link');
+  symlinkSync(path, link);
+  reject(link);
+  chmodSync(path, 0o644);
+  reject(path);
+  chmodSync(path, 0o600);
+  chmodSync(dir, 0o755);
+  reject(path);
+  chmodSync(dir, 0o700);
+  assert.doesNotThrow(() => build({ upstreamBearerTokenFile: path }));
+});
+
+test('production setup persists only the upstream token path and keeps the public route OAuth-only', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-private-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const template = structuredClone(gemini);
+  const path = join(dir, 'token');
+  const token = 'synthetic-private-upstream-value';
+  writeFileSync(path, token, { mode: 0o600 });
+  template.services.library.upstreamBearerTokenFile = path;
+  const result = productionConfig('https://gateway.example.org', template);
+  const destination = join(dir, 'generated');
+  saveConfig(result, destination);
+  const config = JSON.parse(readFileSync(join(destination, 'config.json'), 'utf8'));
+  assert.equal(config.services.library.upstreamBearerTokenFile, path);
+  assert.equal(JSON.stringify(config).includes(token), false);
+  assert.equal(readFileSync(join(destination, 'bootstrap.json'), 'utf8').includes(token), false);
+  const call = await fixture(t, config);
+  assert.equal((await call('/mcp/library-key')).status, 404);
+  assert.equal((await call('/mcp/library', { method: 'POST', key: token })).status, 401);
+  const meta = (await call('/.well-known/oauth-protected-resource/mcp/library')).json();
+  assert.equal(JSON.stringify(meta).includes(path), false);
+  assert.equal(JSON.stringify(meta).includes(token), false);
 });
 
 test('all-tools production template retains separate service grants without enabling key access', async t => {

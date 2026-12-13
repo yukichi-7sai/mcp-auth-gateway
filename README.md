@@ -13,7 +13,7 @@ MCP client → HTTPS reverse proxy → 127.0.0.1:18873 → local MCP servers
 | `/mcp/<id>` | 認可コード + PKCE（S256） | `auth` に `oauth` を指定、または省略 |
 | `/mcp/<id>-key` | 固定 Bearer キー | `auth` に `apiKey` を指定し、そのサービスにキーハッシュを登録 |
 
-クライアント側はステートレスな Streamable HTTP の POST、上流側は `http://127.0.0.1:<port>/<path>` の Streamable HTTP に対応します。公開範囲は `tools/list` と `tools/call`、明示的に有効にした場合のスキル一覧・詳細・ファイル読み取りです。stdio、外部ホスト、上流専用の認証ヘッダー、一般リソース・プロンプト・購読の中継には対応しません。
+クライアント側はステートレスな Streamable HTTP の POST、上流側は `http://127.0.0.1:<port>/<path>` の Streamable HTTP に対応します。上流ごとに[専用の Bearer トークン](#bearer-認証が必要な上流に接続する)を設定できます。公開範囲は `tools/list` と `tools/call`、明示的に有効にした場合のスキル一覧・詳細・ファイル読み取りです。stdio、外部ホスト、一般リソース・プロンプト・購読の中継には対応しません。
 
 MCP TypeScript SDK v2 を使用します。2026-07-28 では `initialize` やセッション ID は不要です。従来の `initialize` を使うクライアントも同じ URL で利用できます。上流はクライアント側とは独立に新旧の仕様を判定します。[通信方式と互換性](docs/design.md#通信方式と互換性)を参照してください。
 
@@ -38,6 +38,21 @@ npm test
 2. `tools` に公開するツールと入力条件を列挙します。外部から変更させない値は `fixedArguments` に置きます。全ツールを許可する場合は `tools` の代わりに `toolMode: "all"` を指定します。
 3. OAuth の手動登録では `oauthClients[].services` にサービス ID を追加します。動的登録では、通常はクライアント側で接続する MCP URL を選び、入口ごとに許可します。
 4. 再起動後、権限を与えたクライアントからツール一覧と実際の応答を確認します。
+
+### Bearer 認証が必要な上流に接続する
+
+対象の `services.<id>` に `upstreamBearerTokenFile` を追加します。次は[書籍検索の設定例](examples/gateway.json)の `services.library` に指定する2項目です。既存の `tools` や入口の認証設定はそのまま使えます。
+
+```json
+{
+  "upstream": "http://127.0.0.1:18875/mcp",
+  "upstreamBearerTokenFile": "/home/example/.config/catalog/token"
+}
+```
+
+ファイルには `Bearer ` を付けずにトークンだけを1行で保存し、実際の絶対パスを指定します。プロジェクト外に置き、実行ユーザーが所有する親ディレクトリを 0700、ファイルを 0600 にします。値を JSON に書く必要はありません。
+
+ゲートウェイは起動時にファイルを読み、そのサービスの上流への通信にだけ `Authorization: Bearer …` を付けます。指定がなければ認証ヘッダーを付けません。指定したファイルを読み取れない場合や形式・権限が不正な場合は起動を中止します。トークン更新後は再起動してください。[ファイルの条件と動的登録への影響](docs/design.md#上流の-bearer-認証)も確認してください。
 
 ### 上流の全ツールとスキルを使う
 

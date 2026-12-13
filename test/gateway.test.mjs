@@ -2,7 +2,10 @@ import test from 'node:test';
 import Provider from 'oidc-provider';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -18,7 +21,18 @@ import owner from '../examples/speech-owner.json' with { type: 'json' };
 
 const { jwks } = localConfig().config;
 
-async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,geminiRegistration,chatgptRegistration,claudeRegistration}={}){
+function tokenFile(t, token) {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-upstream-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const path = join(dir, 'token');
+  writeFileSync(path, token + '\n', { mode: 0o600 });
+  return path;
+}
+
+async function fixture(t, {
+  forward, upstream, upstreamBearerTokenFile, libraryUpstream, speech, overrides,
+  geminiRegistration, chatgptRegistration, claudeRegistration
+} = {}) {
   const reserve=createServer();
   reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
   const port=reserve.address().port;
@@ -34,6 +48,7 @@ async function fixture(t,{forward,upstream,libraryUpstream,speech,overrides,gemi
       speech: speech ?? {
         ...standard.services.speech,
         upstream: upstream ?? standard.services.speech.upstream,
+        upstreamBearerTokenFile,
         auth: ['oauth', 'apiKey'],
         apiKeyHashes: { test: createHash('sha256').update(key).digest('hex') }
       },
@@ -375,7 +390,9 @@ test('startup rejects non-local upstreams and requires an object of tool definit
   assert.throws(() => build({ tools: Object.keys(speech.tools) }), /tools must be an object keyed by tool name/);
 });
 
-async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false, modern = false, reply, factory, resourceReply } = {}) {
+async function mockUpstream(t, {
+  stateful = false, cleanup, toolTimeout = false, modern = false, reply, factory, resourceReply, bearer
+} = {}) {
   const seen = [], deletes = [], closed = [], requests = [];
   const sessionId = stateful ? randomBytes(16).toString('hex') : undefined;
   let session;
@@ -410,6 +427,10 @@ async function mockUpstream(t, { stateful = false, cleanup, toolTimeout = false,
       body = JSON.parse(text);
     }
     requests.push({ method: body?.method ?? req.method, path: req.url, headers: req.headers, body });
+    if (bearer !== undefined && req.headers.authorization !== 'Bearer ' + bearer) {
+      // Deliberately echo the synthetic header to check the gateway's error boundary.
+      return res.writeHead(401, { 'WWW-Authenticate': 'Bearer realm="private-upstream"' }).end(req.headers.authorization);
+    }
     if (reply && body?.method === 'tools/call' && req.url === '/mcp') return reply(res, body.id);
     if (resourceReply && body?.method === 'resources/read') return resourceReply(res, body);
     if (serveModern) return serveModern(req, res, body);
@@ -444,6 +465,55 @@ test('end-to-end gateway forwards speech to a separate mock MCP HTTP server',asy
   assert.deepEqual(deletes, [], 'stateless upstreams receive no session cleanup request');
   assert.deepEqual(requests.filter(x => x.body).map(x => x.method),
     ['server/discover', 'initialize', 'notifications/initialized', 'tools/call']);
+});
+
+test('a private upstream Bearer covers legacy initialization, tool calls and session cleanup', async t => {
+  const bearer = 'fixture-._~+/token==';
+  const mock = await mockUpstream(t, { stateful: true, bearer });
+  const f = await fixture(t, { upstream: mock.url + '/mcp', upstreamBearerTokenFile: tokenFile(t, bearer) });
+  const params = { name: 'appdock_speech_speak', arguments: { text: 'test' } };
+  assert.equal((await f.mcp('/mcp/speech-key', bearer, 'tools/call', params)).status, 401);
+  assert.equal(mock.requests.length, 0);
+  const response = await modernPost(f, 'tools/call', params, { Cookie: 'fixture=local' });
+  assert.equal((await response.json()).result.structuredContent.accepted, true);
+  assert.deepEqual(mock.closed, [mock.sessionId]);
+  assert.deepEqual(mock.requests.filter(x => x.body).map(x => x.method),
+    ['server/discover', 'initialize', 'notifications/initialized', 'tools/call']);
+  for (const { headers, body } of mock.requests) {
+    assert.equal(headers.authorization, 'Bearer ' + bearer);
+    assert.equal(headers.cookie, undefined);
+    assert.equal(JSON.stringify(body ?? {}).includes(bearer), false);
+  }
+});
+
+test('a rejected upstream Bearer never falls back to caller credentials or exposes the challenge', async t => {
+  const mock = await mockUpstream(t, { modern: true, bearer: 'expected' });
+  const f = await fixture(t, { upstream: mock.url + '/mcp', upstreamBearerTokenFile: tokenFile(t, 'wrong') });
+  const response = await modernPost(f, 'tools/call', { name: 'appdock_speech_speak', arguments: { text: 'test' } });
+  assert.equal(response.headers.has('www-authenticate'), false);
+  const { result } = await response.json();
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.content, [{ type: 'text', text: 'Upstream request failed' }]);
+  assert.deepEqual(mock.requests.map(x => x.headers.authorization), ['Bearer wrong']);
+  assert.deepEqual(mock.seen, []);
+});
+
+test('parallel services sharing one upstream URL use separate Bearers', async t => {
+  const mock = await mockUpstream(t, { modern: true });
+  const upstream = mock.url + '/mcp';
+  const library = { ...sample.services.library, upstream, upstreamBearerTokenFile: tokenFile(t, 'library-only') };
+  const f = await fixture(t, { upstream, upstreamBearerTokenFile: tokenFile(t, 'speech-only'), overrides: { library } });
+  const { client } = await authorizedClient(t, f, 'library', library);
+  const [speech, books] = await Promise.all([
+    modernPost(f, 'tools/call', { name: 'appdock_speech_speak', arguments: { text: 'test' } }),
+    client.callTool({ name: 'find_books', arguments: { title: 'test' } })
+  ]);
+  assert.equal((await speech.json()).result.structuredContent.accepted, true);
+  assert.equal(books.content[0].text, 'mock result');
+  const calls = mock.requests.filter(x => x.method === 'tools/call');
+  assert.deepEqual(Object.fromEntries(calls.map(x => [x.body.params.name, x.headers.authorization])), {
+    appdock_speech_speak: 'Bearer speech-only', catalog_search: 'Bearer library-only'
+  });
 });
 
 for (const cleanup of [undefined, 'unsupported', 'timeout']) {
@@ -602,8 +672,9 @@ for (const [label, reply] of [
     JSON.stringify({ jsonrpc: '2.0', id, result: { resultType: 'input_required', requestState: 'step-2' } }))]
 ]) {
   test('modern upstream receives no automatic replay after ' + label, async t => {
-    const { requests, seen, url } = await mockUpstream(t, { modern: true, reply });
-    const f = await fixture(t, { upstream: url + '/mcp' });
+    const bearer = 'fixture-replay';
+    const { requests, seen, url } = await mockUpstream(t, { modern: true, reply, bearer });
+    const f = await fixture(t, { upstream: url + '/mcp', upstreamBearerTokenFile: tokenFile(t, bearer) });
     const response = await f.mcp('/mcp/speech-key', f.key, 'tools/call',
       { name: 'appdock_speech_speak', arguments: { text: 'test' } });
     assert.equal((await response.json()).result.isError, true);
@@ -661,7 +732,9 @@ async function authorizedClient(t, f, service, entry, version = modernVersion) {
 }
 
 test('all tools and static Skills stay scoped across authenticated services with identical names and URIs', async t => {
-  const a = await catalogFixture(t, 'A'), b = await catalogFixture(t, 'B');
+  const bearer = randomBytes(32).toString('base64url');
+  const a = await catalogFixture(t, 'A', { bearer }), b = await catalogFixture(t, 'B');
+  a.entry.upstreamBearerTokenFile = tokenFile(t, bearer);
   const f = await fixture(t, { overrides: { speech: a.entry, library: b.entry } });
   assert.deepEqual([a.requests.length, b.requests.length], [0, 0]);
   const first = await authorizedClient(t, f, 'speech', a.entry);
@@ -724,7 +797,7 @@ test('all tools and static Skills stay scoped across authenticated services with
     assert.equal(mock.count('resources/list') + mock.count('resources/templates/list'), 0);
     for (const { path, headers } of mock.requests) {
       assert.equal(path, '/mcp');
-      assert.equal(headers.authorization, undefined);
+      assert.equal(headers.authorization, mock === a ? 'Bearer ' + bearer : undefined);
       assert.equal(headers.cookie, undefined);
     }
   }
@@ -1009,6 +1082,28 @@ test('Gemini DCR keeps registration, grants and credentials isolated across rest
   assert.equal(Object.hasOwn(meta, 'registration_endpoint'), false);
   await f.restart();
   assert.equal((await f.mcp('/mcp/library', freshToken.access_token, 'tools/list')).status, 401);
+});
+
+test('DCR survives upstream token rotation but requires new consent for a different file', async t => {
+  const mock = await mockUpstream(t, { modern: true });
+  const path = tokenFile(t, 'first');
+  const library = { ...sample.services.library, upstream: mock.url + '/mcp', upstreamBearerTokenFile: path };
+  const f = await fixture(t, { geminiRegistration, overrides: { library } });
+  const client = await (await register(f)).json();
+  const flow = await authorization(f, 'library', registration.scope, client);
+  const tokens = await (await flow.exchange((await flow.complete()).get('code'))).json();
+  const call = () => f.mcp('/mcp/library', tokens.access_token, 'tools/call',
+    { name: 'find_books', arguments: { title: 'test' } });
+  writeFileSync(path, 'rotated');
+  assert.equal((await call()).status, 200);
+  assert.equal(mock.requests.at(-1).headers.authorization, 'Bearer first');
+  await f.restart();
+  assert.equal((await call()).status, 200);
+  assert.equal(mock.requests.at(-1).headers.authorization, 'Bearer rotated');
+  const changed = { ...library, upstreamBearerTokenFile: tokenFile(t, 'rotated') };
+  await f.restart({ services: { speech: standard.services.speech, library: changed } });
+  assert.equal((await call()).status, 401);
+  assert.equal(mock.requests.filter(x => x.method === 'tools/call').length, 2);
 });
 
 test('Gemini DCR checks assigned callback and metadata, leaving no registrations on rejection', async t => {

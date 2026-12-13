@@ -1,6 +1,8 @@
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { specTypeSchemas } from '@modelcontextprotocol/server';
+import { readUpstreamBearer } from './private-path.mjs';
+import { withUpstream } from './upstream.mjs';
 
 export const idRE = /^[a-z][a-z0-9-]{0,47}$/;
 const toolRE = /^[a-zA-Z0-9_.-]{1,128}$/;
@@ -83,7 +85,9 @@ export function readServices(config, origin, local) {
         upstream.origin === origin.origin || Number(upstream.port) === config.port) {
       throw new Error('Upstream must be a separate loopback HTTP MCP endpoint');
     }
-    checkFields(entry, ['label', 'scope', 'upstream', 'toolMode', 'tools', 'skills', 'auth', 'apiKeyHashes', 'limits'], id);
+    checkFields(entry, [
+      'label', 'scope', 'upstream', 'upstreamBearerTokenFile', 'toolMode', 'tools', 'skills', 'auth', 'apiKeyHashes', 'limits'
+    ], id);
     const { toolMode = 'allowlist', skills = false } = entry;
     if (typeof skills !== 'boolean') throw new Error('skills must be a boolean: ' + id);
     if (toolMode === 'all') {
@@ -108,8 +112,11 @@ export function readServices(config, origin, local) {
     }
     const tools = new Map(Object.entries(entry.tools ?? {}).map(([name, tool]) => [name, compileTool(name, tool, ajv)]));
     const path = '/mcp/' + id;
+    // Bind the credential to the validated endpoint without adding it to the serializable config.
+    const bearer = readUpstreamBearer(entry.upstreamBearerTokenFile, id);
     resources.set(id, {
       id, label, scope, path, uri: origin.origin + path, entry, tools, keys,
+      withUpstream: operation => withUpstream(upstream.href, bearer, operation),
       oauth: auth.includes('oauth'), limits: readLimits(entry.limits)
     });
   }

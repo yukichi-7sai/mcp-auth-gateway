@@ -6,19 +6,23 @@ export const privateCache = { cacheScope: 'private', ttlMs: 0 };
 
 // Build the upstream request from the service configuration alone. No caller
 // credentials, cookies, MCP metadata, or resource URIs select a destination.
-async function withUpstream(entry, operation) {
+export async function withUpstream(endpoint, bearer, operation) {
   const client = new Client({ name: 'mcp-auth-gateway', version: '0.1.0' }, {
     versionNegotiation: { mode: 'auto' },
     inputRequired: { autoFulfill: false }
   });
   const signal = AbortSignal.timeout(5000);
   let cleanupSignal;
-  const transport = new StreamableHTTPClientTransport(new URL(entry.upstream), {
+  const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
     requestInit: { redirect: 'error' },
     fetch: (url, options) => {
+      if (new URL(url).href !== endpoint) throw new Error('Unexpected upstream destination');
+      const headers = new Headers(options?.headers);
+      if (bearer) headers.set('Authorization', 'Bearer ' + bearer);
+      else headers.delete('Authorization');
       const deadline = options?.method === 'DELETE' && cleanupSignal ? cleanupSignal : signal;
       return fetch(url, {
-        ...options, redirect: 'error',
+        ...options, headers, redirect: 'error',
         signal: options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline
       });
     }
@@ -47,7 +51,7 @@ export async function readUpstream(r, operation) {
   }
   r.active++;
   try {
-    return await withUpstream(r.entry, operation);
+    return await r.withUpstream(operation);
   } catch (error) {
     // ProtocolError instanceof checks are brand-based across SDK bundles.
     if (error?.constructor === ReadError) throw error;
@@ -63,11 +67,11 @@ export async function listTools(client, options) {
   return tools;
 }
 
-export async function mcpForward(entry, name, args) {
-  return withUpstream(entry, async (client, options) => {
+export async function mcpForward(r, name, args) {
+  return r.withUpstream(async (client, options) => {
     const params = { name, arguments: args };
     let result;
-    if (entry.toolMode === 'all') {
+    if (r.entry.toolMode === 'all') {
       const tool = (await listTools(client, options)).find(item => item.name === name);
       if (!tool || !new AjvJsonSchemaValidator().getValidator(tool.inputSchema)(args).valid) {
         return { isError: true };
